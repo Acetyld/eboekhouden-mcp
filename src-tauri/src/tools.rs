@@ -853,10 +853,14 @@ pub struct UrenArgs {
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct ArchiefArgs {
-    /// Id van een map. Leeg: de lijst met mappen.
+    /// Id van een map (0 is de hoofdmap). Leeg: de lijst met mappen.
     pub map_id: Option<u64>,
-    /// Aantal bestanden, 1 tot 200 (standaard 50).
+    /// Hoogstens zoveel bestanden op deze pagina, 1 tot 200 (standaard 50). Een pagina stopt ook eerder als hij anders te groot wordt; volgende_offset zegt dan waar je verder gaat.
     pub limit: Option<u32>,
+    /// Hoeveel bestanden overslaan (standaard 0). Geef volgende_offset uit het vorige antwoord mee voor de volgende pagina.
+    pub offset: Option<u32>,
+    /// Alleen bestanden waarvan de naam deze tekst bevat (hoofdletters maken niet uit).
+    pub zoek: Option<String>,
     /// Naam van het account in EB MCP, zoals status hem noemt. Verplicht zodra er meer dan één account in EB MCP staat.
     pub account: Option<String>,
 }
@@ -2639,6 +2643,136 @@ fn bijlagen(grid: Value) -> Value {
     grid
 }
 
+/// Files on one page of `digitaal_archief` when the client gives no limit.
+const ARCHIEF_LIMIT: u32 = 50;
+/// About this many characters of files fit on one page of `digitaal_archief`, so the whole answer stays under
+/// about 20,000 characters (an AI client cuts off at 25,000 tokens).
+const ARCHIEF_TEKENS: usize = 16_000;
+/// At most this many subfolders in one answer of `digitaal_archief`.
+const ARCHIEF_MAPPEN: usize = 100;
+
+/// The rows of a folder answer, or an error for an answer in another shape.
+fn archief_rijen(list: Value, path: &str) -> Result<Vec<Value>, String> {
+    match list {
+        Value::Array(rows) => Ok(rows),
+        Value::Null => Ok(Vec::new()),
+        _ => Err(format!(
+            "e-Boekhouden gaf {path} in een onbekende vorm terug"
+        )),
+    }
+}
+
+fn verwijderd(row: &Value) -> bool {
+    row.get("isDeleted").and_then(Value::as_bool) == Some(true)
+}
+
+/// A timestamp to the second: `2026-11-03T12:05:13.067` becomes `2026-11-03T12:05:13`.
+fn tot_de_seconde(value: Option<&Value>) -> Value {
+    match value.and_then(Value::as_str) {
+        Some(text) => Value::String(text.split('.').next().unwrap_or(text).to_owned()),
+        None => value.cloned().unwrap_or(Value::Null),
+    }
+}
+
+/// `folder/directory` as `digitaal_archief` gives it: every folder that is not in the prullenbak, with id, naam
+/// and parent (0 is the hoofdmap).
+fn archief_mappen(list: Value) -> Result<Value, String> {
+    let rows = archief_rijen(list, "folder/directory")?;
+    Ok(Value::Array(
+        rows.iter()
+            .filter(|row| !verwijderd(row))
+            .map(|row| json!({ "id": row.get("id"), "naam": row.get("naam"), "parent": row.get("parentId") }))
+            .collect(),
+    ))
+}
+
+/// One page of `folder/{id}/filelist`, which e-Boekhouden gives whole and oldest first: the subfolders apart,
+/// then the files newest first, filtered on `zoek`, from `offset` on, at most `limit` and at most about
+/// `ARCHIEF_TEKENS` characters (always at least one file when there is one). Files and folders in the
+/// prullenbak are left out, and per file only what says something: the scan timestamps, isDeleted, parentId
+/// (the folder asked for) and soort are dropped.
+fn archief_pagina(
+    list: Value,
+    offset: u32,
+    limit: u32,
+    zoek: Option<&str>,
+) -> Result<Value, String> {
+    let rows = archief_rijen(list, "de map")?;
+    let (folders, files): (Vec<&Value>, Vec<&Value>) = rows
+        .iter()
+        .filter(|row| !verwijderd(row))
+        .partition(|row| row.get("soort").and_then(Value::as_str) == Some("D"));
+    let mappen: Vec<Value> = folders
+        .iter()
+        .take(ARCHIEF_MAPPEN)
+        .map(|row| json!({ "id": row.get("id"), "naam": row.get("naam") }))
+        .collect();
+    let zoek = zoek
+        .map(str::trim)
+        .filter(|z| !z.is_empty())
+        .map(str::to_lowercase);
+    let mut files: Vec<&Value> = files
+        .into_iter()
+        .filter(|row| match &zoek {
+            Some(zoek) => row
+                .get("naam")
+                .and_then(Value::as_str)
+                .is_some_and(|naam| naam.to_lowercase().contains(zoek)),
+            None => true,
+        })
+        .collect();
+    // Newest first: the timestamps are ISO, so their text sorts as time does; the id breaks a tie.
+    let key = |row: &Value| {
+        (
+            row.get("datum")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            row.get("id").and_then(Value::as_u64).unwrap_or_default(),
+        )
+    };
+    files.sort_by_key(|row| std::cmp::Reverse(key(row)));
+    let totaal = files.len();
+    let start = (offset as usize).min(totaal);
+    let mut page = Vec::new();
+    let mut tekens = 0;
+    for row in files.iter().skip(start).take(limit as usize) {
+        let mut file = json!({
+            "id": row.get("id"),
+            "naam": row.get("naam"),
+            "datum": tot_de_seconde(row.get("datum")),
+            "grootte": row.get("size"),
+            "gekoppeld": row.get("koppelCount"),
+        });
+        if let Some(status) = row
+            .get("menHStatus")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            file["status"] = json!(status.trim());
+        }
+        let size = file.to_string().len() + 1;
+        if !page.is_empty() && tekens + size > ARCHIEF_TEKENS {
+            break;
+        }
+        tekens += size;
+        page.push(file);
+    }
+    let next = start + page.len();
+    let mut answer = json!({
+        "mappen": mappen,
+        "totaal": totaal,
+        "offset": start,
+        "aantal": page.len(),
+        "volgende_offset": (next < totaal).then_some(next),
+        "data": page,
+    });
+    if folders.len() > ARCHIEF_MAPPEN {
+        answer["mappen_totaal"] = json!(folders.len());
+    }
+    Ok(answer)
+}
+
 /// A name that is safe as one file or folder name on macOS and Windows: no folder separators, no characters
 /// Windows refuses, no control characters, no leading or trailing dots or spaces, at most 150 characters.
 fn safe_name(name: &str) -> Option<String> {
@@ -3552,7 +3686,7 @@ impl EbMcp {
     }
 
     #[tool(
-        description = "Het digitaal archief: zonder map_id de mappen, met map_id de bestanden in die map.",
+        description = "Het digitaal archief. Zonder map_id: alle mappen (id, naam, parent; 0 is de hoofdmap). Met map_id: de submappen van die map (mappen) en één pagina van zijn bestanden (data), nieuwste eerst, per bestand id, naam, datum, grootte in bytes, gekoppeld (aan hoeveel mutaties of andere dingen) en status (bijvoorbeeld het mutatienummer waaronder hij is ingevoerd). Bladeren: limit (standaard 50, hoogstens 200) en offset. Het antwoord geeft totaal (bestanden in de map, na zoek), offset, aantal en volgende_offset: geef die als offset mee voor de volgende pagina; ontbreekt hij, dan is dit de laatste pagina. Een pagina stopt ook eerder dan limit als het antwoord anders te groot wordt. Zoek op een deel van de bestandsnaam met zoek. Bestanden in de prullenbak staan er niet in. Haal een bestand op met bijlage_downloaden.",
         annotations(title = "Digitaal archief", read_only_hint = true)
     )]
     async fn digitaal_archief(
@@ -3560,32 +3694,33 @@ impl EbMcp {
         Parameters(args): Parameters<ArchiefArgs>,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        match args.map_id {
-            None => {
-                self.simple(
-                    &context,
-                    "digitaal_archief",
-                    &args,
-                    args.account.as_deref(),
-                    "folder/directory",
-                    Ok(vec![]),
-                )
+        let run = match self.begin(&context, "digitaal_archief", &args, args.account.as_deref()) {
+            Ok(run) => run,
+            Err(answer) => return Ok(answer),
+        };
+        let Some(id) = args.map_id else {
+            const PATH: &str = "folder/directory";
+            let result = self
+                .fetch(&run, PATH, Vec::new())
                 .await
-            }
-            Some(id) => {
-                let path = format!("folder/{id}/filelist");
-                let query = grid(args.limit, None);
-                self.simple(
-                    &context,
-                    "digitaal_archief",
-                    &args,
-                    args.account.as_deref(),
-                    &path,
-                    query,
-                )
-                .await
-            }
+                .and_then(archief_mappen);
+            return Ok(self.end(run, PATH, result));
+        };
+        let limit = args.limit.unwrap_or(ARCHIEF_LIMIT);
+        if limit == 0 || limit > MAX_ROWS {
+            return Ok(self.refuse(run, format!("limit moet tussen 1 en {MAX_ROWS} liggen")));
         }
+        let path = format!("folder/{id}/filelist");
+        // e-Boekhouden ignores offset and limit here and always gives the whole folder (seen on 2026-11-28: 926
+        // rows, about 200,000 characters, with limit 5), so EB MCP pages itself. The query is the one that always worked.
+        let query = match grid(Some(MAX_ROWS), None) {
+            Ok(query) => query,
+            Err(message) => return Ok(self.refuse(run, message)),
+        };
+        let result = self.fetch(&run, &path, query).await.and_then(|list| {
+            archief_pagina(list, args.offset.unwrap_or(0), limit, args.zoek.as_deref())
+        });
+        Ok(self.end(run, &path, result))
     }
 
     #[tool(
@@ -6351,6 +6486,124 @@ mod tests {
         assert_eq!(
             bijlagen_dir(downloads, Some(" "), ".."),
             downloads.join("EB MCP").join("administratie")
+        );
+    }
+
+    /// A folder as `folder/{id}/filelist` gives it: `folders` subfolders and `files` files, oldest first, with the
+    /// scan fields and long names the real archive has (seen on 2026-11-28).
+    fn filelist(folders: u64, files: u64) -> Value {
+        let mut rows: Vec<Value> = (0..folders)
+            .map(|i| json!({"datum": "2024-04-08T07:07:09.737", "id": 100 + i, "isDeleted": false, "koppelCount": 0, "naam": format!("Map {i}"), "parentId": 7, "soort": "D"}))
+            .collect();
+        rows.extend((0..files).map(|i| {
+            json!({
+                "dateDone": "2026-11-03T12:05:25.863", "dateRequested": "2026-11-03T12:05:16.067",
+                "datum": format!("2026-{:02}-{:02}T12:05:13.{:03}", 1 + i / 28 % 12, 1 + i % 28, i % 1000),
+                "id": 90_000_000 + i, "isDeleted": false, "koppelCount": 1,
+                "menHStatus": format!("Ingevoerd als mutatie nr: {}.", 10_000 + i),
+                "naam": format!("2026-07-21-Anthropic-eur18,00-kaart5092-Invoice-AIXQBRZM-{i:04}.pdf"),
+                "parentId": 7, "size": 31_000 + i, "soort": "F"
+            })
+        }));
+        Value::Array(rows)
+    }
+
+    #[test]
+    fn an_archive_page_is_small_compact_and_newest_first() {
+        let page = archief_pagina(filelist(3, 300), 0, 5, None).unwrap();
+        assert_eq!(page["totaal"], 300);
+        assert_eq!(page["aantal"], 5);
+        assert_eq!(page["offset"], 0);
+        assert_eq!(page["volgende_offset"], 5);
+        assert_eq!(page["mappen"].as_array().unwrap().len(), 3);
+        assert_eq!(page["mappen"][0], json!({"id": 100, "naam": "Map 0"}));
+        let files = page["data"].as_array().unwrap();
+        assert_eq!(files.len(), 5);
+        // Newest first, cut to the second, only the fields that say something.
+        let first = files[0].as_object().unwrap();
+        let mut keys: Vec<&str> = first.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            ["datum", "gekoppeld", "grootte", "id", "naam", "status"]
+        );
+        assert!(!first["datum"].as_str().unwrap().contains('.'));
+        let dates: Vec<&str> = files.iter().map(|f| f["datum"].as_str().unwrap()).collect();
+        assert!(dates.windows(2).all(|w| w[0] >= w[1]), "{dates:?}");
+    }
+
+    #[test]
+    fn archive_pages_follow_each_other_without_gaps() {
+        let mut seen = Vec::new();
+        let mut offset = 0;
+        loop {
+            let page = archief_pagina(filelist(0, 120), offset, 50, None).unwrap();
+            seen.extend(
+                page["data"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|f| f["id"].as_u64().unwrap()),
+            );
+            match page["volgende_offset"].as_u64() {
+                Some(next) => offset = next as u32,
+                None => break,
+            }
+        }
+        assert_eq!(seen.len(), 120);
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), 120);
+        // Past the end: an empty page, no next one.
+        let page = archief_pagina(filelist(0, 120), 500, 50, None).unwrap();
+        assert_eq!(page["aantal"], 0);
+        assert_eq!(page["offset"], 120);
+        assert!(page["volgende_offset"].is_null());
+    }
+
+    #[test]
+    fn a_full_archive_page_stays_under_twenty_thousand_characters() {
+        let page = archief_pagina(filelist(9, 926), 0, MAX_ROWS, None).unwrap();
+        // The answer as the client gets it, with the envelope `end` puts around it.
+        let answer = json!({"account": "eboekhouden.nl - Vitrion B.V.", "administratie": "Vitrion B.V.", "bron": "folder/25253583/filelist", "rijen": page["aantal"], "data": page});
+        let chars = answer.to_string().chars().count();
+        assert!(chars < 20_000, "{chars}");
+        let aantal = page["aantal"].as_u64().unwrap();
+        assert!(aantal > 50 && aantal < 200, "{aantal}");
+        assert_eq!(page["volgende_offset"], aantal);
+    }
+
+    #[test]
+    fn an_archive_page_leaves_out_the_prullenbak_and_filters_on_name() {
+        let mut list = filelist(1, 4);
+        list[1]["isDeleted"] = json!(true);
+        list[0]["isDeleted"] = json!(true);
+        list[2]["naam"] = json!("Hetzner_2026-11-27.PDF");
+        let page = archief_pagina(list.clone(), 0, 50, None).unwrap();
+        assert_eq!(page["totaal"], 3);
+        assert_eq!(page["mappen"], json!([]));
+        let page = archief_pagina(list, 0, 50, Some(" hetzner ")).unwrap();
+        assert_eq!(page["totaal"], 1);
+        assert_eq!(page["data"][0]["naam"], "Hetzner_2026-11-27.PDF");
+        // A file without menHStatus has no status, and an empty folder is an empty page.
+        let mut list = filelist(0, 1);
+        list[0].as_object_mut().unwrap().remove("menHStatus");
+        let page = archief_pagina(list, 0, 50, None).unwrap();
+        assert!(page["data"][0].get("status").is_none());
+        assert_eq!(archief_pagina(json!([]), 0, 50, None).unwrap()["totaal"], 0);
+        assert!(archief_pagina(json!({"x": 1}), 0, 50, None).is_err());
+    }
+
+    #[test]
+    fn the_folder_list_leaves_out_the_prullenbak() {
+        let list = json!([
+            {"id": 1, "isDeleted": false, "naam": "Verwerkt", "parentId": 0},
+            {"id": 2, "isDeleted": true, "naam": "TODO", "parentId": 0},
+            {"id": 3, "isDeleted": false, "naam": "2024", "parentId": 1}
+        ]);
+        assert_eq!(
+            archief_mappen(list).unwrap(),
+            json!([{"id": 1, "naam": "Verwerkt", "parent": 0}, {"id": 3, "naam": "2024", "parent": 1}])
         );
     }
 
