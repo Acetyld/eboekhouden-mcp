@@ -613,7 +613,11 @@ pub(super) fn verrekenen(
     lines.push(line("Verschil", money(verschil)));
     lines.push(line(
         "Gevolg",
-        "e-Boekhouden boekt twee memoriaalmutaties met de omschrijving Verrekening, één per factuur, op de datum van vandaag. Er gaat niets naar een kostenrekening; de twee posten strepen tegen elkaar weg.",
+        if verschil == 0.0 {
+            "e-Boekhouden boekt twee memoriaalmutaties met de omschrijving Verrekening, één per factuur, op de datum van vandaag. De twee posten strepen tegen elkaar weg; er wordt niets afgeschreven."
+        } else {
+            "e-Boekhouden boekt mutaties met de omschrijving Verrekening op de datum van vandaag. Wat het bij een verschil precies boekt, bepaalt e-Boekhouden zelf."
+        },
     ));
     if verschil != 0.0 {
         lines.push(line(
@@ -678,20 +682,17 @@ pub(super) fn verrekend(answer: &Value, posten: &[Post], open_na: Option<&[Post]
             "let_op": "e-Boekhouden nam de opdracht aan maar gaf geen twee mutatienummers terug. De verrekening kan dus al geboekt zijn. Probeer het niet opnieuw voordat de open posten (open_posten) en de mutaties van de relatie zijn bekeken, en vertel de gebruiker dat de uitkomst onbekend is.",
         });
     }
-    let mutaties: Vec<Value> = [(nr1, "mutatieId1"), (nr2, "mutatieId2")]
+    // The bundle does not say which of the two mutaties belongs to which invoice, so they are not paired here.
+    let number = |nr: String| nr.parse::<u64>().map_or(json!(nr), |n| json!(n));
+    let mutaties = json!([number(nr1), number(nr2)]);
+    let mutatie_ids: Vec<Value> = ["mutatieId1", "mutatieId2"]
         .into_iter()
-        .zip(posten)
-        .map(|((nr, id), post)| {
-            json!({
-                "factuur": post.factuur,
-                "mutatie_nr": nr.parse::<u64>().map_or(json!(nr), |n| json!(n)),
-                "mutatie_id": field(answer, id).cloned().unwrap_or(Value::Null),
-            })
-        })
+        .filter_map(|id| field(answer, id).cloned())
         .collect();
     json!({
         "uitkomst": "verrekend",
         "mutaties": mutaties,
+        "mutatie_ids": mutatie_ids,
         "na_het_verrekenen": nog_open,
     })
 }

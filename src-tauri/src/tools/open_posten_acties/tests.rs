@@ -524,6 +524,11 @@ fn settles_an_invoice_against_its_credit_note() {
     );
     let allowed = verrekenen(Kant::Debiteuren, &[factuur.clone(), part], true).unwrap();
     assert_eq!(label(&allowed, "Verschil"), Some("€ 10,00"));
+    assert!(
+        label(&allowed, "Gevolg")
+            .unwrap()
+            .contains("bepaalt e-Boekhouden zelf")
+    );
     assert!(label(&allowed, "Let op").unwrap().contains("bepaalt zelf"));
 
     // Without the mutatie number of the grid there is nothing to send.
@@ -547,8 +552,8 @@ fn reads_what_was_settled_and_what_stays_open() {
     assert_eq!(
         verrekend(&answer, &posten, Some(&[post("F999", 7, 50.0)])),
         json!({"uitkomst": "verrekend",
-               "mutaties": [{"factuur": "F01195", "mutatie_nr": 9993, "mutatie_id": 501},
-                            {"factuur": "F01228", "mutatie_nr": 9994, "mutatie_id": 502}],
+               "mutaties": [9993, 9994],
+               "mutatie_ids": [501, 502],
                "na_het_verrekenen": [{"factuur": "F01195", "nog_open": 0.0}, {"factuur": "F01228", "nog_open": 0.0}]})
     );
     // What e-Boekhouden left open is reported as it is; a failed read says so.
@@ -1119,7 +1124,8 @@ mod end_to_end {
             .call("akkoord_status", json!({"voorstel_id": id}))
             .await;
         assert!(
-            text.contains(r#""uitkomst":"verrekend""#) && text.contains(r#""mutatie_nr":9993"#),
+            text.contains(r#""uitkomst":"verrekend""#)
+                && text.contains(r#""mutaties":[9993,9994]"#),
             "{text}"
         );
         answers.lock().unwrap().clear();
