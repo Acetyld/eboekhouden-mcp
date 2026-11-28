@@ -121,6 +121,8 @@ pub(super) struct Post {
     /// What is still open (`teOntvangen`; e-Boekhouden uses that name for crediteuren too).
     pub open: f64,
     pub vervaldatum: String,
+    /// The number of the invoice's mutatie (`mutNr`), which verrekenen sends along.
+    pub mut_nr: Option<u64>,
 }
 
 impl Post {
@@ -140,6 +142,10 @@ impl Post {
             bedrag: number(row, "sBedrag"),
             open: number(row, "teOntvangen")?,
             vervaldatum: text(row, "vervaldatum"),
+            mut_nr: field(row, "mutNr").and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+            }),
         })
     }
 
@@ -544,6 +550,150 @@ pub(super) fn afgeboekt(answer: &Value) -> Result<Value, String> {
         ));
     }
     Ok(json!({"afgeboekt": gelukt, "fouten": fouten}))
+}
+
+/// `POST openpost/verrekenen`, as e-Boekhouden's open posten list sends it for "De geselecteerde facturen met
+/// elkaar verrekenen" (`bulkVerreken` in the public bundle): exactly two open posten, each by the invoice
+/// number, relatie and mutatie number of its grid row. There is no date in it: e-Boekhouden dates the two
+/// mutaties itself.
+///
+/// What e-Boekhouden does with two posten of one sign, of two relaties, or whose amounts do not cancel is not
+/// known from the bundle, so the first two are refused and the third only goes with `verschil_toestaan`.
+pub(super) fn verrekenen(
+    kant: Kant,
+    posten: &[Post],
+    verschil_toestaan: bool,
+) -> Result<Built, String> {
+    let [a, b] = posten else {
+        return Err(TWEE_POSTEN.into());
+    };
+    if a.relatie_id != b.relatie_id {
+        return Err(format!(
+            "Factuur {} en factuur {} zijn van verschillende relaties ({} en {}); EB MCP verrekent alleen twee open posten van dezelfde relatie",
+            a.factuur,
+            b.factuur,
+            known(&a.relatie),
+            known(&b.relatie)
+        ));
+    }
+    let (open_a, open_b) = (round2(a.open), round2(b.open));
+    if !open_a.is_finite() || !open_b.is_finite() || open_a * open_b >= 0.0 {
+        return Err(format!(
+            "Factuur {} (nog open {}) en factuur {} (nog open {}) vallen niet tegen elkaar weg: verrekenen kan alleen met een post die nog te ontvangen is en een die nog terug moet, zoals een factuur en haar creditfactuur",
+            a.factuur,
+            money(open_a),
+            b.factuur,
+            money(open_b)
+        ));
+    }
+    let verschil = round2(open_a + open_b);
+    if verschil != 0.0 && !verschil_toestaan {
+        return Err(format!(
+            "Factuur {} (nog open {}) en factuur {} (nog open {}) vallen niet helemaal tegen elkaar weg: het verschil is {}. Geef verschil_toestaan mee om toch te verrekenen; e-Boekhouden bepaalt dan zelf wat er open blijft",
+            a.factuur,
+            money(open_a),
+            b.factuur,
+            money(open_b),
+            money(verschil)
+        ));
+    }
+    let mut numbers = [0_u64; 2];
+    for (n, post) in posten.iter().enumerate() {
+        numbers[n] = post.mut_nr.ok_or_else(|| {
+            format!(
+                "e-Boekhouden gaf geen mutatienummer bij factuur {}; zonder dat nummer kan EB MCP niet verrekenen",
+                post.factuur
+            )
+        })?;
+    }
+    let mut lines = vec![line("Soort", kant.naam())];
+    for post in posten {
+        lines.push(line(&format!("Factuur {}", post.factuur), post.summary()));
+    }
+    lines.push(line("Verschil", money(verschil)));
+    lines.push(line(
+        "Gevolg",
+        "e-Boekhouden boekt twee memoriaalmutaties met de omschrijving Verrekening, één per factuur, op de datum van vandaag. Er gaat niets naar een kostenrekening; de twee posten strepen tegen elkaar weg.",
+    ));
+    if verschil != 0.0 {
+        lines.push(line(
+            "Let op",
+            format!(
+                "de bedragen vallen niet helemaal tegen elkaar weg (verschil {}). e-Boekhouden bepaalt zelf wat er daarna nog open staat; EB MCP leest dat na het verrekenen terug",
+                money(verschil)
+            ),
+        ));
+    }
+    Ok(Built {
+        body: json!({
+            "CredDeb": if kant == Kant::Crediteuren { "C" } else { "D" },
+            "FactuurNummer1": a.factuur,
+            "RelatieId1": a.relatie_id,
+            "mutnummer1": numbers[0],
+            "FactuurNummer2": b.factuur,
+            "RelatieId2": b.relatie_id,
+            "mutnummer2": numbers[1],
+        }),
+        title: format!(
+            "Open posten verrekenen: factuur {} met {} van {}",
+            a.factuur,
+            b.factuur,
+            known(&a.relatie)
+        ),
+        lines,
+    })
+}
+
+/// The refusal for any other number of open posten than two, as e-Boekhouden's own screen gives it.
+pub(super) const TWEE_POSTEN: &str = "Geef precies twee open posten: e-Boekhouden verrekent er twee met elkaar. Verreken meer posten per paar, in aparte aanroepen";
+
+/// What e-Boekhouden answered on `openpost/verrekenen`, with what is still open afterwards (`open_na`: the open
+/// posten of the relatie read again, or `None` when that read failed). An answer without both mutatie numbers is
+/// an unknown outcome, never a plain error: the two mutaties may have been booked, and booking them twice is
+/// worse than looking first.
+pub(super) fn verrekend(answer: &Value, posten: &[Post], open_na: Option<&[Post]>) -> Value {
+    let nog_open: Vec<Value> = posten
+        .iter()
+        .map(|post| {
+            let open = match open_na {
+                Some(open) => json!(
+                    open.iter()
+                        .find(|p| p.relatie_id == post.relatie_id && p.factuur == post.factuur)
+                        .map_or(0.0, |p| round2(p.open))
+                ),
+                None => json!("onbekend"),
+            };
+            json!({"factuur": post.factuur, "nog_open": open})
+        })
+        .collect();
+    let (nr1, nr2) = (
+        text(answer, "mutatieNummer1"),
+        text(answer, "mutatieNummer2"),
+    );
+    if nr1.is_empty() || nr2.is_empty() {
+        return json!({
+            "uitkomst": "onbekend",
+            "antwoord_van_e_boekhouden": answer,
+            "na_het_verrekenen": nog_open,
+            "let_op": "e-Boekhouden nam de opdracht aan maar gaf geen twee mutatienummers terug. De verrekening kan dus al geboekt zijn. Probeer het niet opnieuw voordat de open posten (open_posten) en de mutaties van de relatie zijn bekeken, en vertel de gebruiker dat de uitkomst onbekend is.",
+        });
+    }
+    let mutaties: Vec<Value> = [(nr1, "mutatieId1"), (nr2, "mutatieId2")]
+        .into_iter()
+        .zip(posten)
+        .map(|((nr, id), post)| {
+            json!({
+                "factuur": post.factuur,
+                "mutatie_nr": nr.parse::<u64>().map_or(json!(nr), |n| json!(n)),
+                "mutatie_id": field(answer, id).cloned().unwrap_or(Value::Null),
+            })
+        })
+        .collect();
+    json!({
+        "uitkomst": "verrekend",
+        "mutaties": mutaties,
+        "na_het_verrekenen": nog_open,
+    })
 }
 
 /// What e-Boekhouden answered on `OpenPost/aanmaning`. `Err` only when the answer says that nothing was sent

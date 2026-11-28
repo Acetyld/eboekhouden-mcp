@@ -1,10 +1,10 @@
-//! Open posten: reminders and dunning, postponing, writing off; and berichten and controleopdrachten.
+//! Open posten: reminders and dunning, postponing, writing off, settling two against each other; and berichten and controleopdrachten.
 //!
 //! The tools of this part live here, on their own router (`open_posten_acties_router`), which tools.rs adds to the
 //! server's. Each tool is named in one of the lists below, which the tool-list test in mcp.rs reads.
 //!
 //! Every request shape comes from e-Boekhouden's own web app (the public bundle): the open posten list and its
-//! aanmaning and afboek forms, the berichten pages and the controle-opdracht pages. Postponing an open post
+//! aanmaning and afboek forms and its verreken action, the berichten pages and the controle-opdracht pages. Postponing an open post
 //! ("Uitstellen") is not built: the web app opens an old ASP page for it (`bh/bh_openposten.asp?ACTION=UITSTELLEN`)
 //! instead of calling the API, so there is no request shape to follow.
 
@@ -15,10 +15,10 @@ mod built;
 mod tests;
 
 use built::{
-    Aanmaansjabloon, BerichtActie, Kant, Ontvanger, Post, Tegenrekening, aanmaning, accountant,
-    afboeken, afgeboekt, antwoord_onderwerp, berichten_actie, check_wanted, controle_aanvraag,
-    controle_beoordeling, field, find_posten, is_accountant, moment, pick_tegenrekening,
-    relatie_ids, rows, text, verzonden,
+    Aanmaansjabloon, BerichtActie, Kant, Ontvanger, Post, TWEE_POSTEN, Tegenrekening, aanmaning,
+    accountant, afboeken, afgeboekt, antwoord_onderwerp, berichten_actie, check_wanted,
+    controle_aanvraag, controle_beoordeling, field, find_posten, is_accountant, moment,
+    pick_tegenrekening, relatie_ids, rows, text, verrekend, verrekenen, verzonden,
 };
 
 /// The tools of this part that only read.
@@ -35,6 +35,7 @@ pub(super) const READS: &[&str] = &[
 pub(super) const WRITES: &[&str] = &[
     "aanmaning_versturen",
     "openpost_afboeken",
+    "openposten_verrekenen",
     "bericht_gelezen",
     "bericht_archiveren",
     "bericht_versturen",
@@ -46,6 +47,7 @@ pub(super) const WRITES: &[&str] = &[
 pub(super) const DESTRUCTIVE: &[&str] = &[
     "aanmaning_versturen",
     "openpost_afboeken",
+    "openposten_verrekenen",
     "bericht_versturen",
     "controleopdracht_aanvragen",
     "controleopdracht_beoordelen",
@@ -104,6 +106,18 @@ pub struct OpenpostAfboekenArgs {
     pub datum: Option<String>,
     /// Omschrijving van de boeking, hoogstens 50 tekens (standaard Betalingsverschil).
     pub omschrijving: Option<String>,
+    /// Naam van het account in EB MCP, zoals status hem noemt. Verplicht zodra er meer dan één account in EB MCP staat.
+    pub account: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct OpenpostenVerrekenenArgs {
+    /// debiteuren (te ontvangen, standaard) of crediteuren (te betalen).
+    pub soort: Option<Soort>,
+    /// Precies twee open posten van dezelfde relatie die tegen elkaar wegvallen, zoals een factuur en haar creditfactuur.
+    pub posten: Vec<OpenPostRef>,
+    /// true om ook te verrekenen als de twee openstaande bedragen niet helemaal tegen elkaar wegvallen (standaard niet). e-Boekhouden bepaalt dan zelf wat er open blijft.
+    pub verschil_toestaan: Option<bool>,
     /// Naam van het account in EB MCP, zoals status hem noemt. Verplicht zodra er meer dan één account in EB MCP staat.
     pub account: Option<String>,
 }
@@ -251,19 +265,13 @@ impl EbMcp {
         Ok(all)
     }
 
-    /// The open posten asked for, each found in the open posten of its relatie (`openpost/gridtable/openpost`).
-    async fn opa_open_posten(
+    /// Every open post of each of these relaties (`openpost/gridtable/openpost`).
+    async fn opa_open_van(
         &self,
         run: &Run,
         kant: Kant,
-        wanted: &[OpenPostRef],
-    ) -> Result<Vec<Post>, String> {
-        let wanted: Vec<(String, u64)> = wanted
-            .iter()
-            .map(|p| (p.factuur.clone(), p.relatie_id))
-            .collect();
-        check_wanted(&wanted)?;
-        let relaties = relatie_ids(wanted.iter().map(|(_, id)| *id));
+        relaties: Vec<u64>,
+    ) -> Result<Vec<(u64, Vec<Post>)>, String> {
         let mut open = Vec::with_capacity(relaties.len());
         for relatie_id in relaties {
             let rows = self
@@ -282,6 +290,23 @@ impl EbMcp {
                 rows.iter().filter_map(Post::from_row).collect::<Vec<_>>(),
             ));
         }
+        Ok(open)
+    }
+
+    /// The open posten asked for, each found in the open posten of its relatie.
+    async fn opa_open_posten(
+        &self,
+        run: &Run,
+        kant: Kant,
+        wanted: &[OpenPostRef],
+    ) -> Result<Vec<Post>, String> {
+        let wanted: Vec<(String, u64)> = wanted
+            .iter()
+            .map(|p| (p.factuur.clone(), p.relatie_id))
+            .collect();
+        check_wanted(&wanted)?;
+        let relaties = relatie_ids(wanted.iter().map(|(_, id)| *id));
+        let open = self.opa_open_van(run, kant, relaties).await?;
         find_posten(&wanted, &open)
     }
 
@@ -481,6 +506,45 @@ impl EbMcp {
             this.approve(&run, TOOL, &built, true).await?;
             let answer = this.change(&run, "POST", "openpost/wegboeken", Some(&built.body)).await?;
             afgeboekt(&answer).map_err(Halt::Error)
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Twee open posten met elkaar verrekenen (wegstrepen), zoals De geselecteerde facturen met elkaar verrekenen op de open posten in e-Boekhouden: bedoeld voor een factuur en haar creditfactuur, die daarna allebei niet meer open staan, zodat er geen herinnering meer voor uitgaat. Geef precies twee open posten van dezelfde relatie (uit open_posten), de een nog te ontvangen en de ander nog terug te geven; meer posten verreken je per paar. Dit is iets anders dan openpost_afboeken: verrekenen schrijft niets af en boekt niets naar een kostenrekening, het streept twee posten tegen elkaar weg met twee memoriaalmutaties (omschrijving Verrekening) die e-Boekhouden zelf op vandaag dateert; afboeken boekt een openstaand bedrag naar een grootboekrekening zoals Betalingsverschillen. Vallen de twee bedragen niet helemaal tegen elkaar weg, dan weigert de tool, tenzij verschil_toestaan is meegegeven; e-Boekhouden bepaalt dan zelf wat er open blijft. Het antwoord geeft de twee mutatienummers (data.mutaties) en wat er per factuur daarna nog open staat (data.na_het_verrekenen). Is data.uitkomst onbekend, kijk dan eerst met open_posten en mutaties of de verrekening al is geboekt voordat je het opnieuw probeert. De gebruiker moet dit altijd goedkeuren in EB MCP en ziet daar per factuur de relatie en het openstaande bedrag, en het verschil. Vraagt de wijziging akkoord, dan komt er status wacht met een voorstel_id terug: de wijziging gaat door zodra de gebruiker in EB MCP goedkeurt, akkoord_status geeft later de uitkomst, en je kunt intussen verder met ander werk. Doe de aanroep dan niet opnieuw. Heeft de gebruiker wachten in de aanroep aangezet, dan blijft de aanroep eerst hooguit een paar minuten open en geeft hij de uitkomst zelf als de gebruiker in die tijd beslist.",
+        annotations(
+            title = "Open posten verrekenen",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false
+        )
+    )]
+    async fn openposten_verrekenen(
+        &self,
+        Parameters(args): Parameters<OpenpostenVerrekenenArgs>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        const TOOL: &str = "openposten_verrekenen";
+        let account = args.account.clone();
+        self.write_tool(&context, TOOL, account.as_deref(), args, "Open posten aangeboden om te verrekenen; data.uitkomst zegt of het is geboekt en data.mutaties geeft de mutatienummers", move |this, run, args| async move {
+            let kant = if matches!(args.soort, Some(Soort::Crediteuren)) { Kant::Crediteuren } else { Kant::Debiteuren };
+            // Checked before anything is read.
+            if args.posten.len() != 2 {
+                return Err(Halt::Error(TWEE_POSTEN.into()));
+            }
+            let posten = this.opa_open_posten(&run, kant, &args.posten).await?;
+            let built = verrekenen(kant, &posten, args.verschil_toestaan.unwrap_or(false))?;
+            this.approve(&run, TOOL, &built, true).await?;
+            let answer = this.change(&run, "POST", "openpost/verrekenen", Some(&built.body)).await?;
+            // What is open afterwards is read back, so the answer says what e-Boekhouden really did. A failed
+            // read does not undo the verrekening, so it is reported as unknown and not as an error.
+            let relaties = relatie_ids(posten.iter().map(|p| p.relatie_id));
+            let open_na: Option<Vec<Post>> = this
+                .opa_open_van(&run, kant, relaties)
+                .await
+                .ok()
+                .map(|open| open.into_iter().flat_map(|(_, posts)| posts).collect());
+            Ok(verrekend(&answer, &posten, open_na.as_deref()))
         })
         .await
     }
