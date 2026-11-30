@@ -2247,6 +2247,19 @@ mod tests {
                     axum::Json(json!({"koppelImport": [], "koppelMutatie": if id == 2 { json!([{"mutNr": 16}]) } else { json!([]) }, "koppelOfferte": [], "koppelRelatie": []}))
                 }),
             )
+            .route(
+                // Folder 7 holds a subfolder and 120 files. Like the real API it gives the whole folder, oldest
+                // first, whatever offset and limit say (seen on 2026-11-28).
+                "/v1/api/folder/{id}/filelist",
+                get(|Path(id): Path<u64>| async move {
+                    if id != 7 {
+                        return axum::http::StatusCode::NO_CONTENT.into_response();
+                    }
+                    let mut rows = vec![json!({"datum": "2024-04-08T07:07:09.737", "id": 70, "isDeleted": false, "koppelCount": 0, "naam": "2024", "parentId": 7, "soort": "D"})];
+                    rows.extend((0..120u64).map(|i| json!({"datum": format!("2026-{:02}-{:02}T10:00:00.5", 1 + i / 28, 1 + i % 28), "id": 1000 + i, "isDeleted": false, "koppelCount": 1, "naam": format!("bon-{i}.pdf"), "parentId": 7, "size": 4, "soort": "F", "dateDone": "2026-11-03T12:05:25.863"})));
+                    axum::Json(json!(rows)).into_response()
+                }),
+            )
             .route("/v1/api/factuursjabloon/9", get(|| async { axum::Json(json!({"id": 9, "naam": "Factuursjabloon", "inactief": false, "type": "E"})) }))
             .route("/v1/api/factuursjabloon/9/language", get(|| async { axum::Json(json!("NL")) }))
             .route(
@@ -2383,6 +2396,46 @@ mod tests {
             assert_eq!(answer["data"]["data"], serde_json::json!([]), "{nr}");
             assert_eq!(answer["rijen"], 0, "{nr}");
         }
+
+        // The archive pages itself, since e-Boekhouden gives the whole folder: limit and offset work, newest first.
+        let (is_error, text) = call(
+            "digitaal_archief",
+            serde_json::json!({"map_id": 7, "limit": 5}),
+        )
+        .await;
+        assert!(!is_error, "{text}");
+        let answer: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(answer["bron"], "folder/7/filelist");
+        assert_eq!(answer["rijen"], 5);
+        assert_eq!(answer["data"]["totaal"], 120);
+        assert_eq!(answer["data"]["volgende_offset"], 5);
+        assert_eq!(
+            answer["data"]["mappen"],
+            serde_json::json!([{"id": 70, "naam": "2024"}])
+        );
+        assert_eq!(answer["data"]["data"][0]["id"], 1119);
+        let (_, text) = call(
+            "digitaal_archief",
+            serde_json::json!({"map_id": 7, "limit": 50, "offset": 100}),
+        )
+        .await;
+        let answer: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(answer["rijen"], 20);
+        assert!(answer["data"]["volgende_offset"].is_null());
+        assert_eq!(answer["data"]["data"][19]["id"], 1000);
+        let (_, text) = call(
+            "digitaal_archief",
+            serde_json::json!({"map_id": 7, "zoek": "BON-11"}),
+        )
+        .await;
+        let answer: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(answer["data"]["totaal"], 11);
+        let (is_error, text) = call(
+            "digitaal_archief",
+            serde_json::json!({"map_id": 7, "limit": 0}),
+        )
+        .await;
+        assert!(is_error, "{text}");
 
         // Downloading saves the file in the folder given, never over another one, and answers where it is.
         let dir = std::env::temp_dir().join(format!("ebmcp-bijlage-{}", uuid::Uuid::new_v4()));
