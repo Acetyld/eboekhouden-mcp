@@ -248,7 +248,14 @@ jobs:
         run: |
           set -euo pipefail
           previous="$(git describe --tags --abbrev=0 --match 'v*' "${TAG}^" 2>/dev/null || true)"
-          { echo "## Nieuw"; echo; git log --format='- %s' "${previous:+${previous}..}${TAG}"; } > notes.md
+          # The notes are what the user reads on the release page and in the app's update window. A release that
+          # has its own text (release-notes/<tag>.md) shows that; any other lists its commits, without the
+          # merges and the release commit, which say nothing about what changed.
+          if [ -f "release-notes/${TAG}.md" ]; then
+            cp "release-notes/${TAG}.md" notes.md
+          else
+            { echo "## Nieuw"; echo; git log --no-merges --format='- %s' "${previous:+${previous}..}${TAG}" | grep -v '^- chore(release)' || true; } > notes.md
+          fi
           files=(artifacts/SHA256SUMS)
           while read -r _ name; do
             files+=("artifacts/${name#\*}")
