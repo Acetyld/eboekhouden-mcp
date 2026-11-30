@@ -9,6 +9,7 @@ fn post(factuur: &str, relatie_id: u64, open: f64) -> Post {
         bedrag: Some(121.0),
         open,
         vervaldatum: "2026-10-01T00:00:00".into(),
+        mut_nr: None,
     }
 }
 
@@ -424,6 +425,152 @@ fn reads_what_was_written_off() {
 }
 
 #[test]
+fn settles_an_invoice_against_its_credit_note() {
+    let factuur = Post {
+        mut_nr: Some(4686),
+        ..post("F01195", 7, 12.1)
+    };
+    let credit = Post {
+        bedrag: Some(-12.1),
+        mut_nr: Some(4701),
+        ..post("F01228", 7, -12.1)
+    };
+    let built = verrekenen(Kant::Debiteuren, &[factuur.clone(), credit.clone()], false).unwrap();
+    assert_eq!(
+        built.body,
+        json!({"CredDeb": "D", "FactuurNummer1": "F01195", "RelatieId1": 7, "mutnummer1": 4686,
+               "FactuurNummer2": "F01228", "RelatieId2": 7, "mutnummer2": 4701})
+    );
+    assert_eq!(
+        built.title,
+        "Open posten verrekenen: factuur F01195 met F01228 van Bakkerij Jansen"
+    );
+    assert_eq!(
+        label(&built, "Soort"),
+        Some("open posten debiteuren (te ontvangen)")
+    );
+    assert_eq!(
+        label(&built, "Factuur F01195"),
+        Some("Bakkerij Jansen: nog open € 12,10 van € 121,00, vervaldatum 01-10-2026")
+    );
+    assert_eq!(
+        label(&built, "Factuur F01228"),
+        Some("Bakkerij Jansen: nog open € -12,10, vervaldatum 01-10-2026")
+    );
+    assert_eq!(label(&built, "Verschil"), Some("€ 0,00"));
+    assert!(
+        label(&built, "Gevolg")
+            .unwrap()
+            .contains("memoriaalmutaties")
+    );
+    assert_eq!(label(&built, "Let op"), None);
+    // Suppliers go out as C.
+    let crediteuren =
+        verrekenen(Kant::Crediteuren, &[credit.clone(), factuur.clone()], false).unwrap();
+    assert_eq!(crediteuren.body["CredDeb"], "C");
+    assert_eq!(crediteuren.body["FactuurNummer1"], "F01228");
+
+    // Any other number than two, two of one sign and two relaties are refused.
+    for posten in [
+        vec![factuur.clone()],
+        vec![factuur.clone(), credit.clone(), credit.clone()],
+    ] {
+        let refused = verrekenen(Kant::Debiteuren, &posten, true).unwrap_err();
+        assert!(refused.contains("precies twee"), "{refused}");
+    }
+    let same_sign = verrekenen(
+        Kant::Debiteuren,
+        &[
+            factuur.clone(),
+            Post {
+                mut_nr: Some(1),
+                ..post("F2", 7, 5.0)
+            },
+        ],
+        true,
+    )
+    .unwrap_err();
+    assert!(
+        same_sign.contains("vallen niet tegen elkaar weg"),
+        "{same_sign}"
+    );
+    let two_relaties = verrekenen(
+        Kant::Debiteuren,
+        &[
+            factuur.clone(),
+            Post {
+                relatie_id: 8,
+                ..credit.clone()
+            },
+        ],
+        true,
+    )
+    .unwrap_err();
+    assert!(
+        two_relaties.contains("verschillende relaties"),
+        "{two_relaties}"
+    );
+
+    // Amounts that do not cancel go only when asked for, and the approval says what is not known.
+    let part = Post {
+        mut_nr: Some(4702),
+        ..post("F01229", 7, -2.1)
+    };
+    let refused =
+        verrekenen(Kant::Debiteuren, &[factuur.clone(), part.clone()], false).unwrap_err();
+    assert!(
+        refused.contains("verschil is € 10,00") && refused.contains("verschil_toestaan"),
+        "{refused}"
+    );
+    let allowed = verrekenen(Kant::Debiteuren, &[factuur.clone(), part], true).unwrap();
+    assert_eq!(label(&allowed, "Verschil"), Some("€ 10,00"));
+    assert!(
+        label(&allowed, "Gevolg")
+            .unwrap()
+            .contains("bepaalt e-Boekhouden zelf")
+    );
+    assert!(label(&allowed, "Let op").unwrap().contains("bepaalt zelf"));
+
+    // Without the mutatie number of the grid there is nothing to send.
+    let no_number = verrekenen(
+        Kant::Debiteuren,
+        &[factuur, post("F01228", 7, -12.1)],
+        false,
+    )
+    .unwrap_err();
+    assert!(
+        no_number.contains("geen mutatienummer bij factuur F01228"),
+        "{no_number}"
+    );
+}
+
+#[test]
+fn reads_what_was_settled_and_what_stays_open() {
+    let posten = [post("F01195", 7, 12.1), post("F01228", 7, -12.1)];
+    let answer = json!({"mutatieNummer1": "9993", "mutatieId1": 501, "mutatieNummer2": 9994, "mutatieId2": 502});
+    // Both gone from the open posten: nothing is open any more.
+    assert_eq!(
+        verrekend(&answer, &posten, Some(&[post("F999", 7, 50.0)])),
+        json!({"uitkomst": "verrekend",
+               "mutaties": [9993, 9994],
+               "mutatie_ids": [501, 502],
+               "na_het_verrekenen": [{"factuur": "F01195", "nog_open": 0.0}, {"factuur": "F01228", "nog_open": 0.0}]})
+    );
+    // What e-Boekhouden left open is reported as it is; a failed read says so.
+    let rest = verrekend(&answer, &posten, Some(&[post("F01195", 7, 10.0)]));
+    assert_eq!(rest["na_het_verrekenen"][0]["nog_open"], 10.0);
+    let unread = verrekend(&answer, &posten, None);
+    assert_eq!(unread["uitkomst"], "verrekend");
+    assert_eq!(unread["na_het_verrekenen"][1]["nog_open"], "onbekend");
+    // No two mutatie numbers: unknown, with the advice to look first.
+    for answer in [Value::Null, json!({"mutatieNummer1": "9993"})] {
+        let unknown = verrekend(&answer, &posten, Some(&[]));
+        assert_eq!(unknown["uitkomst"], "onbekend");
+        assert!(unknown["let_op"].as_str().unwrap().contains("niet opnieuw"));
+    }
+}
+
+#[test]
 fn marks_or_archives_only_messages_in_the_inbox() {
     let inbox = [
         json!({"id": 31, "datum": "2026-11-10T09:15:00", "onderwerp": "Btw Q3", "van": "Cijfers & Co"}),
@@ -780,6 +927,10 @@ mod end_to_end {
         for (tool, arguments) in [
             ("aanmaning_versturen", reminder.clone()),
             ("openpost_afboeken", reminder.clone()),
+            (
+                "openposten_verrekenen",
+                json!({"posten": [{"factuur": "F001", "relatie_id": 7}, {"factuur": "C001", "relatie_id": 7}]}),
+            ),
             ("bericht_gelezen", json!({"ids": [31]})),
             ("bericht_archiveren", json!({"ids": [31]})),
             (
@@ -900,6 +1051,84 @@ mod end_to_end {
                         "tegenrekeningId": 88, "factuurNummer": "F001", "relatieId": 7, "crediteuren": false}])
             )]
         );
+        seen.lock().unwrap().clear();
+
+        // Settling two open posten always asks too. One post, or two that do not cancel, is refused without a
+        // proposal; the pair goes out as e-Boekhouden's own screen sends it, and the answer names the mutaties.
+        let paar = json!({"posten": [{"factuur": "F001", "relatie_id": 7}, {"factuur": "C001", "relatie_id": 7}]});
+        let (is_error, text) = client
+            .call(
+                "openposten_verrekenen",
+                json!({"posten": [{"factuur": "F001", "relatie_id": 7}]}),
+            )
+            .await;
+        assert!(is_error && text.contains("precies twee"), "{text}");
+        assert!(reads().is_empty(), "{:?}", reads());
+        let grid = |credit: f64| {
+            json!({
+                "colMetadata": [{"name": "mutFactuur"}, {"name": "mutNr"}, {"name": "relatieId"}, {"name": "bedrijf"}, {"name": "sBedrag"}, {"name": "teOntvangen"}, {"name": "vervaldatum"}],
+                "data": [["F001", 4686, 7, "Bakkerij Jansen", 121.0, 100.0, "2026-10-01T00:00:00"],
+                         ["C001", 4701, 7, "Bakkerij Jansen", credit, credit, "2026-10-15T00:00:00"]]
+            })
+        };
+        answers
+            .lock()
+            .unwrap()
+            .insert("GET openpost/gridtable/openpost".to_owned(), grid(-40.0));
+        let (is_error, text) = client.call("openposten_verrekenen", paar.clone()).await;
+        assert!(is_error && text.contains("verschil is € 60,00"), "{text}");
+        assert!(
+            state
+                .approvals
+                .list()
+                .iter()
+                .all(|p| p.tool != "openposten_verrekenen")
+        );
+        assert!(changes().is_empty());
+        answers
+            .lock()
+            .unwrap()
+            .insert("GET openpost/gridtable/openpost".to_owned(), grid(-100.0));
+        answers.lock().unwrap().insert(
+            "POST openpost/verrekenen".to_owned(),
+            json!({"mutatieNummer1": "9993", "mutatieId1": 501, "mutatieNummer2": "9994", "mutatieId2": 502}),
+        );
+        let (_, text) = client.call("openposten_verrekenen", paar).await;
+        let id = waiting_id(&text);
+        let proposal = up();
+        assert!(proposal.danger);
+        assert_eq!(
+            proposal.title,
+            "Open posten verrekenen: factuur F001 met C001 van Bakkerij Jansen"
+        );
+        assert!(
+            proposal
+                .lines
+                .iter()
+                .any(|l| l.label == "Verschil" && l.value == "€ 0,00"),
+            "{:?}",
+            proposal.lines
+        );
+        assert!(changes().is_empty());
+        assert!(state.approvals.decide(id, true, 1));
+        assert_eq!(settled(&state, id).await, Status::Done);
+        assert_eq!(
+            changes(),
+            vec![(
+                "POST openpost/verrekenen".to_owned(),
+                json!({"CredDeb": "D", "FactuurNummer1": "F001", "RelatieId1": 7, "mutnummer1": 4686,
+                       "FactuurNummer2": "C001", "RelatieId2": 7, "mutnummer2": 4701})
+            )]
+        );
+        let (_, text) = client
+            .call("akkoord_status", json!({"voorstel_id": id}))
+            .await;
+        assert!(
+            text.contains(r#""uitkomst":"verrekend""#)
+                && text.contains(r#""mutaties":[9993,9994]"#),
+            "{text}"
+        );
+        answers.lock().unwrap().clear();
         seen.lock().unwrap().clear();
 
         // Archiving is an ordinary change: on this account it goes without asking.
