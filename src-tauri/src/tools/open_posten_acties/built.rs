@@ -648,6 +648,27 @@ pub(super) fn verrekenen(
     })
 }
 
+/// The two open posten read again after the approval, next to how the proposal showed them. The user approved
+/// those amounts: a payment or a credit booked while the proposal waited changes what the verrekening does, so
+/// it does not go out then. `verrekenen` is asked again as well, so a difference that came up is refused too.
+pub(super) fn nog_zoals_voorgesteld(voorgesteld: &[Post], nu: &[Post]) -> Result<(), String> {
+    for post in voorgesteld {
+        let open = nu
+            .iter()
+            .find(|p| p.relatie_id == post.relatie_id && p.factuur == post.factuur)
+            .map(|p| round2(p.open));
+        if open != Some(round2(post.open)) {
+            return Err(format!(
+                "Factuur {} stond in het voorstel open voor {} en nu voor {}: de open posten zijn veranderd terwijl het voorstel wachtte. Er is niets verrekend; bekijk open_posten en doe de aanroep opnieuw",
+                post.factuur,
+                money(round2(post.open)),
+                open.map_or("niets meer".to_owned(), money)
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The refusal for any other number of open posten than two, as e-Boekhouden's own screen gives it.
 pub(super) const TWEE_POSTEN: &str = "Geef precies twee open posten: e-Boekhouden verrekent er twee met elkaar. Verreken meer posten per paar, in aparte aanroepen";
 
@@ -674,7 +695,9 @@ pub(super) fn verrekend(answer: &Value, posten: &[Post], open_na: Option<&[Post]
         text(answer, "mutatieNummer1"),
         text(answer, "mutatieNummer2"),
     );
-    if nr1.is_empty() || nr2.is_empty() {
+    // A number of 0 is no mutatie either.
+    let missing = |nr: &str| nr.is_empty() || nr.parse::<u64>() == Ok(0);
+    if missing(&nr1) || missing(&nr2) {
         return json!({
             "uitkomst": "onbekend",
             "antwoord_van_e_boekhouden": answer,

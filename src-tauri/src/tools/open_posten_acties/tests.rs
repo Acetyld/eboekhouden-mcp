@@ -425,6 +425,26 @@ fn reads_what_was_written_off() {
 }
 
 #[test]
+fn a_verrekening_does_not_go_out_when_the_posten_moved_while_it_waited() {
+    let voorgesteld = [post("F01195", 7, 12.1), post("F01196", 7, -12.1)];
+    assert!(nog_zoals_voorgesteld(&voorgesteld, &voorgesteld).is_ok());
+    // A payment came in on the invoice.
+    let betaald = [post("F01195", 7, 2.1), post("F01196", 7, -12.1)];
+    let refused = nog_zoals_voorgesteld(&voorgesteld, &betaald).unwrap_err();
+    assert!(
+        refused.contains("F01195") && refused.contains("niets verrekend"),
+        "{refused}"
+    );
+    // One of the two is no longer open at all.
+    let weg = [post("F01196", 7, -12.1)];
+    assert!(
+        nog_zoals_voorgesteld(&voorgesteld, &weg)
+            .unwrap_err()
+            .contains("niets meer")
+    );
+}
+
+#[test]
 fn settles_an_invoice_against_its_credit_note() {
     let factuur = Post {
         mut_nr: Some(4686),
@@ -563,7 +583,11 @@ fn reads_what_was_settled_and_what_stays_open() {
     assert_eq!(unread["uitkomst"], "verrekend");
     assert_eq!(unread["na_het_verrekenen"][1]["nog_open"], "onbekend");
     // No two mutatie numbers: unknown, with the advice to look first.
-    for answer in [Value::Null, json!({"mutatieNummer1": "9993"})] {
+    for answer in [
+        Value::Null,
+        json!({"mutatieNummer1": "9993"}),
+        json!({"mutatieNummer1": 0, "mutatieNummer2": 0}),
+    ] {
         let unknown = verrekend(&answer, &posten, Some(&[]));
         assert_eq!(unknown["uitkomst"], "onbekend");
         assert!(unknown["let_op"].as_str().unwrap().contains("niet opnieuw"));
@@ -1093,7 +1117,7 @@ mod end_to_end {
             "POST openpost/verrekenen".to_owned(),
             json!({"mutatieNummer1": "9993", "mutatieId1": 501, "mutatieNummer2": "9994", "mutatieId2": 502}),
         );
-        let (_, text) = client.call("openposten_verrekenen", paar).await;
+        let (_, text) = client.call("openposten_verrekenen", paar.clone()).await;
         let id = waiting_id(&text);
         let proposal = up();
         assert!(proposal.danger);
@@ -1126,6 +1150,26 @@ mod end_to_end {
         assert!(
             text.contains(r#""uitkomst":"verrekend""#)
                 && text.contains(r#""mutaties":[9993,9994]"#),
+            "{text}"
+        );
+        seen.lock().unwrap().clear();
+
+        // A payment or credit booked while the proposal waited: the open posten are read again after the
+        // approval, and the verrekening the user approved for other amounts does not go out.
+        let (_, text) = client.call("openposten_verrekenen", paar).await;
+        let id = waiting_id(&text);
+        answers
+            .lock()
+            .unwrap()
+            .insert("GET openpost/gridtable/openpost".to_owned(), grid(-90.0));
+        assert!(state.approvals.decide(id, true, 1));
+        assert_eq!(settled(&state, id).await, Status::Failed);
+        assert!(changes().is_empty(), "{:?}", changes());
+        let (_, text) = client
+            .call("akkoord_status", json!({"voorstel_id": id}))
+            .await;
+        assert!(
+            text.contains("C001") && text.contains("niets verrekend"),
             "{text}"
         );
         answers.lock().unwrap().clear();

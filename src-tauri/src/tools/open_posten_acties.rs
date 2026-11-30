@@ -18,7 +18,8 @@ use built::{
     Aanmaansjabloon, BerichtActie, Kant, Ontvanger, Post, TWEE_POSTEN, Tegenrekening, aanmaning,
     accountant, afboeken, afgeboekt, antwoord_onderwerp, berichten_actie, check_wanted,
     controle_aanvraag, controle_beoordeling, field, find_posten, is_accountant, moment,
-    pick_tegenrekening, relatie_ids, rows, text, verrekend, verrekenen, verzonden,
+    nog_zoals_voorgesteld, pick_tegenrekening, relatie_ids, rows, text, verrekend, verrekenen,
+    verzonden,
 };
 
 /// The tools of this part that only read.
@@ -535,6 +536,17 @@ impl EbMcp {
             let posten = this.opa_open_posten(&run, kant, &args.posten).await?;
             let built = verrekenen(kant, &posten, args.verschil_toestaan.unwrap_or(false))?;
             this.approve(&run, TOOL, &built, true).await?;
+            // A payment or credit may have been booked on one of the two while the proposal waited.
+            let nu = this
+                .opa_open_posten(&run, kant, &args.posten)
+                .await
+                .map_err(|e| format!("{e}. Na het akkoord zijn de open posten opnieuw gelezen en dat lukte niet zo; er is niets verrekend"))?;
+            nog_zoals_voorgesteld(&posten, &nu)?;
+            if verrekenen(kant, &nu, args.verschil_toestaan.unwrap_or(false))?.body != built.body {
+                return Err(Halt::Error(
+                    "De open posten zijn veranderd terwijl het voorstel wachtte. Er is niets verrekend; bekijk open_posten en doe de aanroep opnieuw".into(),
+                ));
+            }
             let answer = this.change(&run, "POST", "openpost/verrekenen", Some(&built.body)).await?;
             // What is open afterwards is read back, so the answer says what e-Boekhouden really did. A failed
             // read does not undo the verrekening, so it is reported as unknown and not as an error.
