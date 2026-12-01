@@ -998,10 +998,9 @@ impl ClassicPage {
             .location
             .as_deref()
             .is_some_and(|l| l.to_lowercase().contains("inloggen"));
+        // The password field by its name anywhere in the page, however many fields come before it.
         to_login
-            || input_names(&self.body)
-                .iter()
-                .any(|n| n.eq_ignore_ascii_case("txtWachtwoord"))
+            || self.body.to_lowercase().contains("txtwachtwoord")
             || page_title(&self.body).is_some_and(|t| t.to_lowercase().starts_with("inloggen"))
     }
 }
@@ -1759,6 +1758,38 @@ mod tests {
         assert_eq!(not_yet.status, 200);
         assert!(!valid_session(&not_yet));
         assert!(not_yet.error.is_some());
+    }
+
+    #[test]
+    fn a_classic_page_that_is_the_login_page_or_leads_to_it_is_told() {
+        let page = |body: &str, location: Option<&str>| ClassicPage {
+            body: body.to_owned(),
+            location: location.map(str::to_owned),
+        };
+        assert!(page("", Some("inloggen.asp?msg=1")).asks_login());
+        assert!(page("<title>Inloggen | e-Boekhouden.nl</title>", None).asks_login());
+        let many: String = (0..20).map(|i| format!("<input name=\"f{i}\">")).collect();
+        assert!(page(&format!("{many}<input name=\"txtWachtwoord\">"), None).asks_login());
+        assert!(!page("<h2>VERZENDING VOLTOOID</h2>", None).asks_login());
+        assert!(!page("", None).asks_login());
+    }
+
+    #[tokio::test]
+    async fn a_classic_page_is_asked_by_name_only() {
+        let client = EbClient::new(&mock().await);
+        for bad in [
+            "",
+            "../v1/api/auth",
+            "mingz.asp?x=1",
+            "https://evil.example/a.asp",
+            "a/b.asp",
+            "mingz.php",
+        ] {
+            let (call, page) = client.classic_get(bad, &[], &[]).await;
+            assert_eq!(call.error.as_deref(), Some("Ongeldig pad"), "{bad}");
+            assert_eq!(call.status, 0, "{bad}");
+            assert!(page.is_none());
+        }
     }
 
     #[tokio::test]

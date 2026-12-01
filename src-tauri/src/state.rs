@@ -210,6 +210,7 @@ impl AppState {
             && old.key != key
         {
             self.jar.sign_out(&old.key);
+            self.jar.sign_out(&classic_key(&old.key));
         }
         let _ = self.events.send(AppEvent::SessionsChanged);
     }
@@ -1022,7 +1023,11 @@ mod tests {
         let id = Uuid::new_v4();
         state.add_session(id, "A", "eb-1");
         state.add_session(id, "A", "eb-2");
-        assert_eq!(*jar.signed_out.lock().unwrap(), vec!["eb-1".to_owned()]);
+        // The old session goes with the classic host's cookies it had.
+        assert_eq!(
+            *jar.signed_out.lock().unwrap(),
+            vec!["eb-1".to_owned(), "eb-1#classic".to_owned()]
+        );
         assert_eq!(state.session_count(), 1);
     }
 }

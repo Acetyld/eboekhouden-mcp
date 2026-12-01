@@ -123,6 +123,8 @@ pub(super) struct Post {
     pub vervaldatum: String,
     /// The number of the invoice's mutatie (`mutNr`), which verrekenen sends along.
     pub mut_nr: Option<u64>,
+    /// When a betaalopdracht was made for this invoice before (`lastBeDatum`); empty when never.
+    pub betaalopdracht: String,
 }
 
 impl Post {
@@ -142,6 +144,7 @@ impl Post {
             bedrag: number(row, "sBedrag"),
             open: number(row, "teOntvangen")?,
             vervaldatum: text(row, "vervaldatum"),
+            betaalopdracht: text(row, "lastBeDatum"),
             mut_nr: field(row, "mutNr").and_then(|v| {
                 v.as_u64()
                     .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
@@ -851,6 +854,17 @@ pub(super) fn betaalbestand(
             &format!("Factuur {}", post.factuur),
             format!("{} naar {}, {iban}", money(open), known(naam)),
         ));
+        if !post.betaalopdracht.is_empty() {
+            // e-Boekhouden itself only shows an icon for this; a second file for the same invoice pays it twice.
+            lines.push(line(
+                "Let op",
+                format!(
+                    "voor factuur {} is op {} al een betaalopdracht gemaakt. Kijk of die al bij de bank staat of is betaald voordat je dit goedkeurt",
+                    post.factuur,
+                    moment(&post.betaalopdracht)
+                ),
+            ));
+        }
     }
     let totaal = round2(totaal);
     lines.push(line("Aantal", posten.len()));
@@ -974,8 +988,14 @@ pub(super) fn ing_verzending(answer: &Value) -> Option<Vec<(String, String)>> {
 /// What the ING page said. Only its own words count as sent ("Verzending voltooid", seen on 2026-12-01); the
 /// login page means the classic session was gone and nothing went out; anything else is unknown, since the file
 /// may be at the bank.
-pub(super) fn naar_ing(body: Option<&str>, asks_login: bool, error: Option<&str>) -> Value {
-    let sent = body.is_some_and(|b| b.to_lowercase().contains("verzending voltooid"));
+pub(super) fn naar_ing(
+    status: u16,
+    body: Option<&str>,
+    asks_login: bool,
+    error: Option<&str>,
+) -> Value {
+    let sent = (200..300).contains(&status)
+        && body.is_some_and(|b| b.to_lowercase().contains("verzending voltooid"));
     if sent {
         return json!({
             "uitkomst": "verstuurd",
@@ -983,7 +1003,9 @@ pub(super) fn naar_ing(body: Option<&str>, asks_login: bool, error: Option<&str>
             "let_op": "Het bestand staat bij ING klaar om te signeren. Er is nog niets betaald: de gebruiker signeert de opdracht zelf in Mijn ING Zakelijk.",
         });
     }
-    if asks_login {
+    // No request went out at all (the session was already gone here), or the page asked to sign in.
+    let never_asked = status == 0 && error.is_some_and(|e| e.starts_with("Niet ingelogd"));
+    if asks_login || never_asked {
         return json!({
             "uitkomst": "niet_verstuurd",
             "bank": "ING",

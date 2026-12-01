@@ -10,6 +10,7 @@ fn post(factuur: &str, relatie_id: u64, open: f64) -> Post {
         open,
         vervaldatum: "2026-10-01T00:00:00".into(),
         mut_nr: None,
+        betaalopdracht: String::new(),
     }
 }
 
@@ -504,6 +505,20 @@ fn builds_a_payment_file_only_for_posten_that_can_be_paid() {
             .unwrap_err()
             .contains("geen geldig IBAN")
     );
+    // An invoice that was in a payment file before is said aloud.
+    let again = [Post {
+        betaalopdracht: "2026-11-26T00:00:00".into(),
+        ..post("INK-1", 7, 100.0)
+    }];
+    let warned = betaalbestand(&again, wie, "NL20INGB0001234567", false, false).unwrap();
+    assert!(
+        warned.lines.iter().any(|l| l.label == "Let op"
+            && l.value.contains("INK-1")
+            && l.value.contains("al een betaalopdracht")),
+        "{:?}",
+        warned.lines
+    );
+    assert!(built.lines.iter().all(|l| l.label != "Let op"));
     // Sent on to the bank: the title and a line say so.
     let sent = betaalbestand(&posten, wie, "NL20INGB0001234567", true, true).unwrap();
     assert_eq!(
@@ -570,9 +585,31 @@ fn sends_to_ing_only_with_what_the_export_named_and_reads_the_page_strictly() {
         assert_eq!(ing_verzending(&other), None, "{key}");
     }
     let page = "<h2>VERZENDING VOLTOOID</h2><p>Het bestand is verzonden naar de ING.</p>";
-    assert_eq!(naar_ing(Some(page), false, None)["uitkomst"], "verstuurd");
     assert_eq!(
-        naar_ing(Some("<form><input name=txtWachtwoord></form>"), true, None)["uitkomst"],
+        naar_ing(200, Some(page), false, None)["uitkomst"],
+        "verstuurd"
+    );
+    assert_eq!(
+        naar_ing(
+            200,
+            Some("<form><input name=txtWachtwoord></form>"),
+            true,
+            None
+        )["uitkomst"],
+        "niet_verstuurd"
+    );
+    // The words on an error page do not count, and a request that never went out was certainly not sent.
+    assert_eq!(
+        naar_ing(500, Some(page), false, None)["uitkomst"],
+        "onbekend"
+    );
+    assert_eq!(
+        naar_ing(
+            0,
+            None,
+            false,
+            Some("Niet ingelogd bij X. Log in met de tool inloggen.")
+        )["uitkomst"],
         "niet_verstuurd"
     );
     for (body, error) in [
@@ -580,7 +617,7 @@ fn sends_to_ing_only_with_what_the_export_named_and_reads_the_page_strictly() {
         (None, Some("e-Boekhouden antwoordde niet binnen 30 s")),
         (Some(""), None),
     ] {
-        let unknown = naar_ing(body, false, error);
+        let unknown = naar_ing(if body.is_some() { 200 } else { 0 }, body, false, error);
         assert_eq!(unknown["uitkomst"], "onbekend");
         assert!(unknown["let_op"].as_str().unwrap().contains("niet opnieuw"));
     }

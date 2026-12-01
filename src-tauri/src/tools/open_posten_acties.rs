@@ -694,7 +694,17 @@ impl EbMcp {
                 Err(e) => return Err(Halt::Error(e)),
             };
             // From here the file exists at e-Boekhouden: whatever happens with the download, the change is done.
-            let mut done = json!({"uitkomst": "gemaakt", "aantal": aantal, "totaal": totaal});
+            let mut done = json!({"uitkomst": "gemaakt", "aantal": aantal});
+            if aantal == args.posten.len() as u64 {
+                done["totaal"] = json!(totaal);
+            } else {
+                // Fewer went in than were asked for: the total of the proposal is not the total of the file.
+                done["gevraagd"] = json!(args.posten.len());
+                done["let_op_aantal"] = json!(format!(
+                    "e-Boekhouden zette {aantal} van de {} facturen in het bestand. Kijk met open_posten (lastBeDatum) welke erin zitten; het totaal van het voorstel geldt niet voor dit bestand.",
+                    args.posten.len()
+                ));
+            }
             if let Some(bank) = built::field(&answer, "bankKoppel").and_then(Value::as_str).filter(|b| !b.is_empty()) {
                 done["bankkoppeling"] = json!(bank);
             }
@@ -737,6 +747,7 @@ impl EbMcp {
                             .api_classic(run.account.id, built::ING_PAGINA, &query, Some(run.id), &run.client)
                             .await;
                         naar_ing(
+                            call.status,
                             page.as_ref().map(|p| p.body.as_str()),
                             page.as_ref().is_some_and(|p| p.asks_login()),
                             call.error.as_deref(),
