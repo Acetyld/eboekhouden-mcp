@@ -575,6 +575,7 @@ impl EbClient {
             calls: Vec::new(),
             notes: Vec::new(),
             outcome: Login::Error(String::new()),
+            classic: Vec::new(),
         };
         let fetched = Instant::now();
         let page_url = self.classic.join("inloggen.asp").expect("login page URL");
@@ -687,6 +688,13 @@ impl EbClient {
             cookies.push(cookie);
         }
         run.outcome = classic_outcome(call.status, &answer.body, &page_body, &cookies);
+        if matches!(run.outcome, Login::Session(_)) {
+            run.classic = cookies
+                .iter()
+                .filter(|c| !c.shared && c.name != "auth-token")
+                .map(|c| (c.name.clone(), c.value.clone()))
+                .collect();
+        }
         if !matches!(run.outcome, Login::Session(_)) {
             let new = new_on_page(&answer.body, &page_body, username);
             if !new.is_empty() {
@@ -699,6 +707,46 @@ impl EbClient {
         }
         run.calls.push(call);
         run
+    }
+
+    /// `GET <classic>/<page>?<query>` with these cookies, as the browser does when the web app shows a classic
+    /// page in a frame. Never retried and no redirect is followed: some of these pages act when they load.
+    pub async fn classic_get(
+        &self,
+        page: &str,
+        query: &[(String, String)],
+        cookies: &[(String, String)],
+    ) -> (ApiCall, Option<ClassicPage>) {
+        let named = !page.is_empty()
+            && page.ends_with(".asp")
+            && page
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.'))
+            && !page.contains("..");
+        let url = named.then(|| self.classic.join(page).ok()).flatten();
+        let Some(mut url) = url else {
+            let call = ApiCall {
+                method: "GET",
+                path: format!("bh/{page}"),
+                query: query.to_vec(),
+                status: 0,
+                duration_ms: 0,
+                bytes: 0,
+                rows: None,
+                json: None,
+                error: Some("Ongeldig pad".into()),
+            };
+            return (call, None);
+        };
+        if !query.is_empty() {
+            url.query_pairs_mut().extend_pairs(query);
+        }
+        let (call, answer) = self.classic_call("GET", url, None, cookies).await;
+        let page = answer.map(|a| ClassicPage {
+            body: a.body,
+            location: a.location,
+        });
+        (call, page)
     }
 
     /// One request to the classic pages, as a browser would send it. The answer's body and cookies come back
@@ -930,6 +978,32 @@ pub struct LoginRun {
     pub calls: Vec<ApiCall>,
     pub notes: Vec<String>,
     pub outcome: Login,
+    /// After a sign-in: the cookies of the classic host only (its ASP session, its server name). The API never
+    /// gets them; a classic page that acts for the session does (`classic_get`). Never logged or shown.
+    pub classic: Vec<(String, String)>,
+}
+
+/// A classic page as `classic_get` read it.
+#[derive(Debug, PartialEq)]
+pub struct ClassicPage {
+    pub body: String,
+    /// Where the page sends the browser on, when it does; a signed-out session is sent to the login page.
+    pub location: Option<String>,
+}
+
+impl ClassicPage {
+    /// Whether this is the login page, or the way to it: the classic session is gone.
+    pub fn asks_login(&self) -> bool {
+        let to_login = self
+            .location
+            .as_deref()
+            .is_some_and(|l| l.to_lowercase().contains("inloggen"));
+        to_login
+            || input_names(&self.body)
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case("txtWachtwoord"))
+            || page_title(&self.body).is_some_and(|t| t.to_lowercase().starts_with("inloggen"))
+    }
 }
 
 /// The login page as `login_page` fetched it, for `login_submit`.
@@ -1698,6 +1772,9 @@ mod tests {
             run.outcome,
             Login::Session(vec![("auth-token".into(), "jwt".into())])
         );
+        // Those are kept apart, for the classic pages only.
+        assert!(!run.classic.is_empty(), "{:?}", run.classic.len());
+        assert!(run.classic.iter().all(|(name, _)| name != "auth-token"));
         let paths: Vec<(&str, &str)> = run
             .calls
             .iter()

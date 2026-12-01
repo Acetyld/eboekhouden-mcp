@@ -229,6 +229,7 @@ impl AppState {
         if let Some(session) = &removed {
             log::info!("uitgelogd {}: {why}", session.label);
             self.jar.sign_out(&session.key);
+            self.jar.sign_out(&classic_key(&session.key));
             let _ = self.events.send(AppEvent::SessionsChanged);
         }
         removed.is_some()
@@ -372,6 +373,41 @@ impl AppState {
     ) -> (ApiCall, Option<(Vec<u8>, Option<String>)>) {
         self.api_download_query(account_id, path, &[], parent, client)
             .await
+    }
+
+    /// A GET on one of e-Boekhouden's classic pages in the session of `account_id`: the session's cookies with
+    /// those of the classic host. Logged like any call. `None` when there was no answer, or no session.
+    pub async fn api_classic(
+        &self,
+        account_id: Uuid,
+        page: &str,
+        query: &[(String, String)],
+        parent: Option<u64>,
+        client: &str,
+    ) -> (ApiCall, Option<crate::ebapi::ClassicPage>) {
+        let path = format!("bh/{page}");
+        let key = self
+            .sessions
+            .read()
+            .unwrap()
+            .get(&account_id)
+            .filter(|s| !s.expired)
+            .map(|s| s.key.clone());
+        match self.session_cookies(account_id, &path) {
+            Err(refused) => {
+                let (call, label) = *refused;
+                self.log_call(&call, account_id, label, parent, client, false);
+                (call, None)
+            }
+            Ok((mut cookies, label)) => {
+                if let Some(classic) = key.and_then(|k| self.jar.cookies(&classic_key(&k)).ok()) {
+                    cookies.extend(classic);
+                }
+                let (call, answer) = self.client.classic_get(page, query, &cookies).await;
+                self.log_call(&call, account_id, label, parent, client, true);
+                (call, answer)
+            }
+        }
     }
 
     /// As `api_download`, for a file that is asked for by a query (`?clId=`).
@@ -674,6 +710,11 @@ impl AppState {
     }
 }
 
+/// Where the jar keeps the classic host's cookies of the session under `key`.
+pub fn classic_key(key: &str) -> String {
+    format!("{key}#classic")
+}
+
 fn not_signed_in(path: &str, query: &[(String, String)], label: &str) -> ApiCall {
     ApiCall {
         method: "GET",
@@ -752,7 +793,11 @@ mod tests {
         assert_eq!(state.session_count(), 1);
         assert!(state.sign_out(id, "test"));
         assert_eq!(state.session_count(), 0);
-        assert_eq!(*jar.signed_out.lock().unwrap(), vec!["eb-1".to_owned()]);
+        // The classic host's cookies of that session go with it.
+        assert_eq!(
+            *jar.signed_out.lock().unwrap(),
+            vec!["eb-1".to_owned(), "eb-1#classic".to_owned()]
+        );
     }
 
     #[test]

@@ -18,8 +18,8 @@ use built::{
     Aanmaansjabloon, Begunstigde, BerichtActie, Kant, Ontvanger, Post, TWEE_POSTEN, Tegenrekening,
     aanmaning, accountant, afboeken, afgeboekt, antwoord_onderwerp, berichten_actie, betaalbestand,
     betaalbestand_gemaakt, check_wanted, controle_aanvraag, controle_beoordeling, field,
-    find_posten, is_accountant, moment, nog_zoals_voorgesteld, pick_tegenrekening, relatie_ids,
-    rows, text, verrekend, verrekenen, verzonden,
+    find_posten, ing_verzending, is_accountant, moment, naar_ing, nog_zoals_voorgesteld,
+    pick_tegenrekening, relatie_ids, rows, text, verrekend, verrekenen, verzonden,
 };
 
 /// The tools of this part that only read.
@@ -133,6 +133,8 @@ pub struct BetaalbestandMakenArgs {
     pub iban: Option<String>,
     /// true om de betalingen als één afschrijving op het afschrift te laten komen (verplicht voor Mijn ING Zakelijk). Standaard niet, zoals in e-Boekhouden.
     pub groeperen: Option<bool>,
+    /// true om het bestand direct na het maken via de bankkoppeling van e-Boekhouden naar de bank te sturen (alleen ING), zoals Betaalbestand direct naar de ING versturen. Standaard niet: dan wordt het alleen opgeslagen.
+    pub naar_bank: Option<bool>,
     /// Map op deze computer om het bestand in te zetten, als volledig pad (standaard de map Downloads).
     pub map: Option<String>,
     /// Naam van het account in EB MCP, zoals status hem noemt. Verplicht zodra er meer dan één account in EB MCP staat.
@@ -607,18 +609,43 @@ impl EbMcp {
                 .unwrap_or_default()
                 .to_owned(),
         };
+        let naar_bank = args.naar_bank.unwrap_or(false);
+        if naar_bank {
+            // The page that sends to the bank lives on the classic site and needs its session. Asked for before
+            // anything is made, with the page the browser itself loads to keep that session alive.
+            let (call, page) = self
+                .state
+                .api_classic(
+                    run.account.id,
+                    "updatesessie.asp",
+                    &[],
+                    Some(run.id),
+                    &run.client,
+                )
+                .await;
+            let alive = page
+                .as_ref()
+                .is_some_and(|p| (200..300).contains(&call.status) && !p.asks_login());
+            if !alive {
+                return Err(Halt::Error(format!(
+                    "EB MCP heeft voor {} geen werkende sessie op de oude site van e-Boekhouden, en die is nodig om naar de bank te sturen. Log het account opnieuw in (inloggen) en doe de aanroep dan opnieuw, of laat naar_bank weg om alleen het bestand te maken. Er is niets gemaakt",
+                    run.account.label
+                )));
+            }
+        }
         let built = betaalbestand(
             &posten,
             &begunstigden,
             &eigen,
             args.groeperen.unwrap_or(false),
+            naar_bank,
         )?;
         let totaal = built::round2(posten.iter().map(|p| built::round2(p.open)).sum());
         Ok((built, totaal))
     }
 
     #[tool(
-        description = "Een SEPA-betaalbestand maken van open inkoopfacturen, zoals Betaalbestand maken bij de open posten (te betalen) in e-Boekhouden. Geef de open posten van crediteuren die betaald moeten worden (uit open_posten met soort crediteuren). e-Boekhouden maakt het bestand zelf: per factuur het openstaande bedrag naar het IBAN van de relatie, betaald van het eigen IBAN van de administratie (of iban). Een uitvoerdatum is er niet; die bepaalt e-Boekhouden. Heeft een relatie geen (geldig) IBAN, dan weigert de tool en noemt hij de relatie; er wordt niets stil overgeslagen. Een creditfactuur kan er niet in. Met groeperen komen de betalingen als één afschrijving op het afschrift (verplicht voor Mijn ING Zakelijk); die ene bankregel boek je later met mutatie_toevoegen als factuurbetaling_verstuurd met bankregel_id en alle facturen in betalingen. e-Boekhouden noteert bij elke factuur wanneer de betaalopdracht is gemaakt: open_posten geeft dat als lastBeDatum. Het bestand wordt op deze computer opgeslagen, standaard in de map Downloads, en het antwoord geeft het pad, het aantal betaalopdrachten en het totaal. Er wordt pas betaald als iemand het bestand bij de bank aanbiedt en daar goedkeurt; EB MCP stuurt het niet naar de bank. Is data.uitkomst onbekend, kijk dan eerst met open_posten (lastBeDatum) of het bestand is gemaakt voordat je het opnieuw probeert. Dit is een betaalopdracht: de gebruiker moet dit altijd goedkeuren in EB MCP en ziet daar elke factuur met de begunstigde, zijn IBAN en het bedrag, en het totaal. Vraagt de wijziging akkoord, dan komt er status wacht met een voorstel_id terug: de wijziging gaat door zodra de gebruiker in EB MCP goedkeurt, akkoord_status geeft later de uitkomst, en je kunt intussen verder met ander werk. Doe de aanroep dan niet opnieuw. Heeft de gebruiker wachten in de aanroep aangezet, dan blijft de aanroep eerst hooguit een paar minuten open en geeft hij de uitkomst zelf als de gebruiker in die tijd beslist.",
+        description = "Een SEPA-betaalbestand maken van open inkoopfacturen, zoals Betaalbestand maken bij de open posten (te betalen) in e-Boekhouden. Geef de open posten van crediteuren die betaald moeten worden (uit open_posten met soort crediteuren). e-Boekhouden maakt het bestand zelf: per factuur het openstaande bedrag naar het IBAN van de relatie, betaald van het eigen IBAN van de administratie (of iban). Een uitvoerdatum is er niet; die bepaalt e-Boekhouden. Heeft een relatie geen (geldig) IBAN, dan weigert de tool en noemt hij de relatie; er wordt niets stil overgeslagen. Een creditfactuur kan er niet in. Met groeperen komen de betalingen als één afschrijving op het afschrift (verplicht voor Mijn ING Zakelijk); die ene bankregel boek je later met mutatie_toevoegen als factuurbetaling_verstuurd met bankregel_id en alle facturen in betalingen. e-Boekhouden noteert bij elke factuur wanneer de betaalopdracht is gemaakt: open_posten geeft dat als lastBeDatum. Het bestand wordt op deze computer opgeslagen, standaard in de map Downloads, en het antwoord geeft het pad, het aantal betaalopdrachten en het totaal. Er wordt pas betaald als iemand het bestand bij de bank aanbiedt en daar goedkeurt. Met naar_bank stuurt EB MCP het bestand direct na het maken via de bankkoppeling van e-Boekhouden naar ING (zoals Betaalbestand direct naar de ING versturen; andere banken niet): het staat daar dan klaar om te signeren, en signeren doet de gebruiker zelf. data.naar_bank.uitkomst zegt verstuurd, niet_verstuurd of onbekend; bij onbekend kijkt de gebruiker eerst bij de bank, en bij niet_verstuurd is het bestand wel gemaakt, dus maak het niet opnieuw. Zonder naar_bank stuurt EB MCP het nergens heen. Is data.uitkomst onbekend, kijk dan eerst met open_posten (lastBeDatum) of het bestand is gemaakt voordat je het opnieuw probeert. Dit is een betaalopdracht: de gebruiker moet dit altijd goedkeuren in EB MCP en ziet daar elke factuur met de begunstigde, zijn IBAN en het bedrag, en het totaal. Vraagt de wijziging akkoord, dan komt er status wacht met een voorstel_id terug: de wijziging gaat door zodra de gebruiker in EB MCP goedkeurt, akkoord_status geeft later de uitkomst, en je kunt intussen verder met ander werk. Doe de aanroep dan niet opnieuw. Heeft de gebruiker wachten in de aanroep aangezet, dan blijft de aanroep eerst hooguit een paar minuten open en geeft hij de uitkomst zelf als de gebruiker in die tijd beslist.",
         annotations(
             title = "Betaalbestand maken",
             read_only_hint = false,
@@ -696,6 +723,26 @@ impl EbMcp {
                     "e-Boekhouden maakte het bestand, maar EB MCP kon het niet ophalen ({}). {manual}",
                     call.error.unwrap_or_else(|| format!("status {}", call.status))
                 )),
+            }
+            if args.naar_bank.unwrap_or(false) {
+                done["naar_bank"] = match ing_verzending(&answer) {
+                    None => json!({
+                        "uitkomst": "niet_verstuurd",
+                        "let_op": "e-Boekhouden heeft voor dit IBAN geen ING-koppeling (of gaf de gegevens ervan niet terug), dus het bestand is niet naar een bank gestuurd. Het is wel gemaakt en opgeslagen: bied dat zelf bij de bank aan.",
+                    }),
+                    Some(query) => {
+                        // One request, never a second: loading this page is the sending.
+                        let (call, page) = this
+                            .state
+                            .api_classic(run.account.id, built::ING_PAGINA, &query, Some(run.id), &run.client)
+                            .await;
+                        naar_ing(
+                            page.as_ref().map(|p| p.body.as_str()),
+                            page.as_ref().is_some_and(|p| p.asks_login()),
+                            call.error.as_deref(),
+                        )
+                    }
+                };
             }
             Ok(done)
         })

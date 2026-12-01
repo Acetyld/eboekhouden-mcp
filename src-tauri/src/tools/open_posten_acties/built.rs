@@ -799,6 +799,7 @@ pub(super) fn betaalbestand(
     begunstigden: &[Begunstigde],
     eigen_iban: &str,
     groeperen: bool,
+    naar_bank: bool,
 ) -> Result<Built, String> {
     if posten.is_empty() {
         return Err("Geef minstens één open post (factuurnummer met relatie_id)".into());
@@ -862,10 +863,21 @@ pub(super) fn betaalbestand(
             "elke betaling apart"
         },
     ));
-    lines.push(line(
-        "Gevolg",
-        "e-Boekhouden maakt een SEPA-betaalbestand en noteert bij elke factuur dat er een betaalopdracht is gemaakt. EB MCP slaat het bestand op deze computer op. Er wordt pas betaald als iemand het bestand bij de bank aanbiedt en daar goedkeurt.",
-    ));
+    if naar_bank {
+        lines.push(line(
+            "Naar de bank",
+            "direct na het maken stuurt EB MCP het bestand via de bankkoppeling van e-Boekhouden naar ING, als die koppeling er voor dit IBAN is. Het staat daar dan klaar om te signeren",
+        ));
+        lines.push(line(
+            "Gevolg",
+            "e-Boekhouden maakt een SEPA-betaalbestand, noteert bij elke factuur dat er een betaalopdracht is gemaakt en zet het bestand klaar bij de bank. EB MCP slaat het ook op deze computer op. Er wordt pas betaald als jij de opdracht bij de bank signeert; dat doet EB MCP nooit.",
+        ));
+    } else {
+        lines.push(line(
+            "Gevolg",
+            "e-Boekhouden maakt een SEPA-betaalbestand en noteert bij elke factuur dat er een betaalopdracht is gemaakt. EB MCP slaat het bestand op deze computer op en stuurt het nergens heen. Er wordt pas betaald als iemand het bestand bij de bank aanbiedt en daar goedkeurt.",
+        ));
+    }
     Ok(Built {
         body: json!({
             "batch": groeperen,
@@ -873,7 +885,12 @@ pub(super) fn betaalbestand(
             "openPosten": posten.iter().map(|p| json!({"factuur": p.factuur, "relatieId": p.relatie_id})).collect::<Vec<_>>(),
         }),
         title: format!(
-            "Betaalbestand maken: {} {} voor {}",
+            "Betaalbestand maken{}: {} {} voor {}",
+            if naar_bank {
+                " en naar de bank sturen"
+            } else {
+                ""
+            },
             posten.len(),
             if posten.len() == 1 {
                 "factuur"
@@ -918,6 +935,69 @@ pub(super) fn betaalbestand_gemaakt(answer: &Value) -> Result<(u64, u64), String
         Some(id) => Ok((id, count)),
         None => Err("onbekend".into()),
     }
+}
+
+/// The page that hands a made betaalbestand to ING, as the web app opens it in a frame when the export's answer
+/// names an ING koppeling (`bankKoppel: "ING"`; `handleBankKoppelResponse` in the public bundle, and seen on a
+/// real administration on 2026-12-01): `bh/mingz.asp` with the file's name, the name ING gets and the id of the
+/// koppeling. Loading the page is the sending; there is no step in between. `None` when the answer names no
+/// ING koppeling or lacks one of the three; the other banks (ABN AMRO, Rabobank, bunq) are not built.
+pub(super) const ING_PAGINA: &str = "mingz.asp";
+
+pub(super) fn ing_verzending(answer: &Value) -> Option<Vec<(String, String)>> {
+    if text(answer, "bankKoppel") != "ING" {
+        return None;
+    }
+    let plain = |value: String| {
+        (!value.is_empty()
+            && value.len() <= 120
+            && !value.contains("..")
+            && value
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+        .then_some(value)
+    };
+    let file = plain(text(answer, "filename"))?;
+    let adit = plain(text(answer, "aditFileName"))?;
+    let koppel = field(answer, "koppelId")
+        .and_then(Value::as_u64)
+        .filter(|id| *id > 0)?;
+    Some(vec![
+        ("ACTION".to_owned(), "SENDLOM".to_owned()),
+        ("SOORT".to_owned(), "PAY".to_owned()),
+        ("f".to_owned(), file),
+        ("O".to_owned(), format!("{adit}.xml")),
+        ("RKID".to_owned(), koppel.to_string()),
+    ])
+}
+
+/// What the ING page said. Only its own words count as sent ("Verzending voltooid", seen on 2026-12-01); the
+/// login page means the classic session was gone and nothing went out; anything else is unknown, since the file
+/// may be at the bank.
+pub(super) fn naar_ing(body: Option<&str>, asks_login: bool, error: Option<&str>) -> Value {
+    let sent = body.is_some_and(|b| b.to_lowercase().contains("verzending voltooid"));
+    if sent {
+        return json!({
+            "uitkomst": "verstuurd",
+            "bank": "ING",
+            "let_op": "Het bestand staat bij ING klaar om te signeren. Er is nog niets betaald: de gebruiker signeert de opdracht zelf in Mijn ING Zakelijk.",
+        });
+    }
+    if asks_login {
+        return json!({
+            "uitkomst": "niet_verstuurd",
+            "bank": "ING",
+            "let_op": "e-Boekhouden vroeg om opnieuw in te loggen, dus het bestand is niet naar ING gestuurd. Het bestand zelf is wel gemaakt en opgeslagen: bied dat bij de bank aan, en maak het niet opnieuw.",
+        });
+    }
+    json!({
+        "uitkomst": "onbekend",
+        "bank": "ING",
+        "let_op": format!(
+            "Of het bestand bij ING is aangekomen, is niet zeker ({}). Probeer het niet opnieuw: laat de gebruiker eerst in Mijn ING Zakelijk kijken of de batch er staat.",
+            error.unwrap_or("de pagina van e-Boekhouden zei niet dat de verzending is voltooid")
+        ),
+    })
 }
 
 /// What e-Boekhouden answered on `OpenPost/aanmaning`. `Err` only when the answer says that nothing was sent
