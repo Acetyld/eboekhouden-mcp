@@ -3147,7 +3147,7 @@ impl EbMcp {
             "let_op": if self.state.session_count() == 0 {
                 "Nog niemand ingelogd. Log een account in met de tool inloggen, of vraag de gebruiker in te loggen via EB MCP in de menubalk."
             } else if can_write {
-                "Per account staat bij rechten wat er mag, per soort wijziging: boeken_en_wijzigen (toevoegen en wijzigen), verwijderen, versturen (mail, Peppol, het incassobestand, een bericht of opdracht aan de accountant) en ingrijpend (crediteren, in bulk factureren of boeken, afboeken, open posten verrekenen, de beginbalans, bedrijfsgegevens, een btw-aangifte verwerken). Elk staat op uit (de tool weigert), met akkoord (de gebruiker keurt elke wijziging goed in EB MCP) of zonder akkoord; versturen en ingrijpend gaan nooit zonder akkoord. Een wijziging die op akkoord wacht geeft status wacht en een voorstel_id terug, en akkoord_status geeft later de uitkomst; heeft de gebruiker wachten in de aanroep aangezet, dan blijft de aanroep eerst open tot hij beslist (hooguit een paar minuten). wacht_op_akkoord zegt hoe het nu staat."
+                "Per account staat bij rechten wat er mag, per soort wijziging: boeken_en_wijzigen (toevoegen en wijzigen), verwijderen, versturen (mail, Peppol, het incassobestand, een betaalbestand, een bericht of opdracht aan de accountant) en ingrijpend (crediteren, in bulk factureren of boeken, afboeken, open posten verrekenen, de beginbalans, bedrijfsgegevens, een btw-aangifte verwerken). Elk staat op uit (de tool weigert), met akkoord (de gebruiker keurt elke wijziging goed in EB MCP) of zonder akkoord; versturen en ingrijpend gaan nooit zonder akkoord. Een wijziging die op akkoord wacht geeft status wacht en een voorstel_id terug, en akkoord_status geeft later de uitkomst; heeft de gebruiker wachten in de aanroep aangezet, dan blijft de aanroep eerst open tot hij beslist (hooguit een paar minuten). wacht_op_akkoord zegt hoe het nu staat."
             } else {
                 "Alleen lezen: schrijven staat voor elk account uit. De gebruiker kan het per account aanzetten in EB MCP onder Accounts."
             },
@@ -3434,7 +3434,7 @@ impl EbMcp {
     }
 
     #[tool(
-        description = "Open posten: facturen die nog betaald moeten worden, van debiteuren of crediteuren.",
+        description = "Open posten: facturen die nog betaald moeten worden, van debiteuren of crediteuren. Per post onder meer mutFactuur, mutNr, relatieId, sBedrag (factuurbedrag), sBetaald en teOntvangen (wat nog open staat, ook bij crediteuren). lastBeDatum is de datum waarop er voor deze factuur een betaalopdracht in een betaalbestand is gezet (leeg als dat nog niet is gebeurd): zo zie je welke facturen al in een batch zaten.",
         annotations(title = "Open posten", read_only_hint = true)
     )]
     async fn open_posten(

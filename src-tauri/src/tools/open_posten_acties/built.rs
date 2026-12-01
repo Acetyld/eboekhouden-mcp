@@ -720,6 +720,206 @@ pub(super) fn verrekend(answer: &Value, posten: &[Post], open_na: Option<&[Post]
     })
 }
 
+/// Whether an error of a change means e-Boekhouden certainly did not do it: it refused in words, the session
+/// was gone, or the request never went out. A timeout or a lost connection can come after the change was done.
+pub(super) fn zeker_niet_gedaan(error: &str) -> bool {
+    [
+        "e-Boekhouden weigert dit",
+        "Niet (meer) ingelogd",
+        "Niet ingelogd",
+        "Geen toegang",
+        "Dit bestaat niet (meer) bij e-Boekhouden",
+        "e-Boekhouden vraagt om rustiger",
+    ]
+    .iter()
+    .any(|start| error.starts_with(start))
+}
+
+/// An IBAN as e-Boekhouden's own form cleans it: no spaces or dots, capitals.
+pub(super) fn iban_schoon(value: &str) -> String {
+    value
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '.')
+        .flat_map(char::to_uppercase)
+        .collect()
+}
+
+/// An IBAN by ISO 13616: country, check digits, letters and digits only, and 1 modulo 97.
+pub(super) fn iban_geldig(iban: &str) -> bool {
+    let b = iban.as_bytes();
+    if !(15..=34).contains(&b.len())
+        || !b[..2].iter().all(u8::is_ascii_uppercase)
+        || !b[2..4].iter().all(u8::is_ascii_digit)
+        || !b.iter().all(u8::is_ascii_alphanumeric)
+    {
+        return false;
+    }
+    let mut rest = 0_u32;
+    for c in iban[4..].chars().chain(iban[..4].chars()) {
+        // A letter counts as two digits: A is 10, Z is 35.
+        let value = c.to_digit(36).unwrap_or(0);
+        rest = if value >= 10 {
+            (rest * 100 + value) % 97
+        } else {
+            (rest * 10 + value) % 97
+        };
+    }
+    rest == 1
+}
+
+/// The IBAN and name of a relatie as `GET relatie/{id}` gives them.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Begunstigde {
+    pub relatie_id: u64,
+    pub naam: String,
+    pub iban: String,
+}
+
+impl Begunstigde {
+    pub(super) fn from_relatie(relatie_id: u64, relatie: &Value) -> Self {
+        Self {
+            relatie_id,
+            naam: text(relatie, "bedrijf"),
+            iban: iban_schoon(&text(relatie, "iban")),
+        }
+    }
+}
+
+/// `POST openpost/export/betaalbestand?isCreditFactuur=false`, as the open posten list of e-Boekhouden sends it
+/// for "Betaalbestand maken" on crediteuren (`app-open-post-betaalbestand-form` in the public bundle): the own
+/// IBAN, whether the bank shows the payments as one line, and each open post by invoice number and relatie.
+/// e-Boekhouden writes the SEPA file itself and notes on each invoice when its betaalopdracht was made
+/// (`lastBeDatum` in the grid). The form has no execution date.
+///
+/// The form only takes posten that still have something to pay and a total above zero; credit notes go through
+/// a button of their own, which is not built. A relatie without an IBAN is refused by name here: what
+/// e-Boekhouden does with one is not known from the bundle.
+pub(super) fn betaalbestand(
+    posten: &[Post],
+    begunstigden: &[Begunstigde],
+    eigen_iban: &str,
+    groeperen: bool,
+) -> Result<Built, String> {
+    if posten.is_empty() {
+        return Err("Geef minstens één open post (factuurnummer met relatie_id)".into());
+    }
+    let eigen = iban_schoon(eigen_iban);
+    if eigen.is_empty() {
+        return Err("Er is geen eigen IBAN bekend om van te betalen: geef iban mee, of vul hem in e-Boekhouden in bij de bedrijfsgegevens".into());
+    }
+    if !iban_geldig(&eigen) {
+        return Err(format!("{eigen} is geen geldig IBAN om van te betalen"));
+    }
+    let mut lines = vec![line("Betalen van", &eigen)];
+    let mut totaal = 0.0;
+    for post in posten {
+        let open = round2(post.open);
+        if !open.is_finite() || open <= 0.0 {
+            return Err(format!(
+                "Factuur {} van {} heeft niets te betalen (nog open {}). Een creditfactuur gaat niet in dit betaalbestand",
+                post.factuur,
+                known(&post.relatie),
+                money(open)
+            ));
+        }
+        let wie = begunstigden
+            .iter()
+            .find(|b| b.relatie_id == post.relatie_id);
+        let naam = wie
+            .map(|b| b.naam.as_str())
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or(&post.relatie);
+        let iban = wie.map(|b| b.iban.as_str()).unwrap_or_default();
+        if iban.is_empty() {
+            return Err(format!(
+                "Relatie {} (id {}) heeft geen IBAN, dus factuur {} kan niet in het betaalbestand. Vul het IBAN in bij de relatie (relatie_wijzigen) of laat deze factuur weg. Er is niets gemaakt",
+                known(naam),
+                post.relatie_id,
+                post.factuur
+            ));
+        }
+        if !iban_geldig(iban) {
+            return Err(format!(
+                "Het IBAN van relatie {} (id {}) is niet geldig: {iban}. Er is niets gemaakt",
+                known(naam),
+                post.relatie_id
+            ));
+        }
+        totaal += open;
+        lines.push(line(
+            &format!("Factuur {}", post.factuur),
+            format!("{} naar {}, {iban}", money(open), known(naam)),
+        ));
+    }
+    let totaal = round2(totaal);
+    lines.push(line("Aantal", posten.len()));
+    lines.push(line("Totaal", money(totaal)));
+    lines.push(line(
+        "Op het afschrift",
+        if groeperen {
+            "als één afschrijving (gegroepeerd)"
+        } else {
+            "elke betaling apart"
+        },
+    ));
+    lines.push(line(
+        "Gevolg",
+        "e-Boekhouden maakt een SEPA-betaalbestand en noteert bij elke factuur dat er een betaalopdracht is gemaakt. EB MCP slaat het bestand op deze computer op. Er wordt pas betaald als iemand het bestand bij de bank aanbiedt en daar goedkeurt.",
+    ));
+    Ok(Built {
+        body: json!({
+            "batch": groeperen,
+            "iban": eigen,
+            "openPosten": posten.iter().map(|p| json!({"factuur": p.factuur, "relatieId": p.relatie_id})).collect::<Vec<_>>(),
+        }),
+        title: format!(
+            "Betaalbestand maken: {} {} voor {}",
+            posten.len(),
+            if posten.len() == 1 {
+                "factuur"
+            } else {
+                "facturen"
+            },
+            money(totaal)
+        ),
+        lines,
+    })
+}
+
+/// What e-Boekhouden answered on the export: the id of the file to download and how many betaalopdrachten went
+/// in, or its errors, with which nothing was exported (the web app says so in those words).
+pub(super) fn betaalbestand_gemaakt(answer: &Value) -> Result<(u64, u64), String> {
+    if let Some(errors) = field(answer, "errors").filter(|e| !e.is_null()) {
+        let details: Vec<String> = match errors {
+            Value::Array(list) => list
+                .iter()
+                .map(|e| e.as_str().map_or_else(|| e.to_string(), str::to_owned))
+                .collect(),
+            other => vec![
+                other
+                    .as_str()
+                    .map_or_else(|| other.to_string(), str::to_owned),
+            ],
+        };
+        if !details.is_empty() {
+            return Err(format!(
+                "e-Boekhouden heeft geen betaalopdrachten geëxporteerd: {}",
+                details.join("; ")
+            ));
+        }
+    }
+    let id = field(answer, "fileId")
+        .and_then(Value::as_u64)
+        .filter(|id| *id > 0);
+    let count = field(answer, "succesCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    match id {
+        Some(id) => Ok((id, count)),
+        None => Err("onbekend".into()),
+    }
+}
+
 /// What e-Boekhouden answered on `OpenPost/aanmaning`. `Err` only when the answer says that nothing was sent
 /// (`sendEmails` is there and 0). Any other answer that does not say how many went out may still have sent mail:
 /// it comes back as an unknown outcome with the advice to look at the history first, never as a plain error

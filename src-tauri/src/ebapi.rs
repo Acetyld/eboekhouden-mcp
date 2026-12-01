@@ -297,11 +297,12 @@ impl EbClient {
         &self,
         cookies: &[(String, String)],
         path: &str,
+        query: &[(String, String)],
     ) -> (ApiCall, Option<(Vec<u8>, Option<String>)>) {
         let mut call = ApiCall {
             method: "GET",
             path: path.to_owned(),
-            query: Vec::new(),
+            query: query.to_vec(),
             status: 0,
             duration_ms: 0,
             bytes: 0,
@@ -309,7 +310,7 @@ impl EbClient {
             json: None,
             error: None,
         };
-        let url = match self.url(path, &[]) {
+        let url = match self.url(path, query) {
             Ok(url) => url,
             Err(e) => {
                 call.error = Some(e);

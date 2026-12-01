@@ -370,6 +370,19 @@ impl AppState {
         parent: Option<u64>,
         client: &str,
     ) -> (ApiCall, Option<(Vec<u8>, Option<String>)>) {
+        self.api_download_query(account_id, path, &[], parent, client)
+            .await
+    }
+
+    /// As `api_download`, for a file that is asked for by a query (`?clId=`).
+    pub async fn api_download_query(
+        &self,
+        account_id: Uuid,
+        path: &str,
+        query: &[(String, String)],
+        parent: Option<u64>,
+        client: &str,
+    ) -> (ApiCall, Option<(Vec<u8>, Option<String>)>) {
         match self.session_cookies(account_id, path) {
             Err(refused) => {
                 let (call, label) = *refused;
@@ -377,7 +390,7 @@ impl AppState {
                 (call, None)
             }
             Ok((cookies, label)) => {
-                let (call, file) = self.client.download(&cookies, path).await;
+                let (call, file) = self.client.download(&cookies, path, query).await;
                 if matches!(call.status, 300..=399 | 401) {
                     self.mark_expired(account_id);
                 }

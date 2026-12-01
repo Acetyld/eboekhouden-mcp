@@ -70,7 +70,8 @@ pub enum Kind {
 }
 
 /// The tools that send something out of e-Boekhouden.
-pub const SENDS: [&str; 8] = [
+pub const SENDS: [&str; 9] = [
+    "betaalbestand_maken",
     "factuur_mailen",
     "facturen_mailen",
     "offerte_mailen",
