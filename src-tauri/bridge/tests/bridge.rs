@@ -348,6 +348,45 @@ async fn says_to_start_eb_mcp_when_there_is_no_token() {
 
 /// A tool call that waits (for the user's approval in EB MCP) sends progress events and answers much later; a
 /// request sent after it must get its answer first, and the progress must reach the client before the answer.
+/// How long a step of a conversation with the bridge may take. Far more than it needs: a step that takes this
+/// long hangs, and the test then fails and says where, in place of holding up the whole run for good.
+const STEP: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// `step`, or a failure that names it when it does not end within `STEP`.
+async fn within<T>(what: &str, step: impl std::future::Future<Output = T>) -> T {
+    match tokio::time::timeout(STEP, step).await {
+        Ok(done) => done,
+        Err(_) => panic!(
+            "no {what} within {} s: the bridge or the test hangs here",
+            STEP.as_secs()
+        ),
+    }
+}
+
+/// The next line the bridge writes.
+#[track_caller]
+fn line<'a>(
+    out: &'a mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+) -> impl std::future::Future<Output = String> + 'a {
+    let at = std::panic::Location::caller();
+    async move {
+        within(
+            &format!("line from the bridge (asked at line {})", at.line()),
+            out.next_line(),
+        )
+        .await
+        .unwrap()
+        .expect("the bridge closed its output")
+    }
+}
+
+/// Waits for the bridge to stop after its input was closed.
+async fn ended(child: &mut tokio::process::Child) {
+    within("end of the bridge after its input closed", child.wait())
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn a_waiting_call_holds_up_nothing_and_its_progress_comes_through_at_once() {
     use axum::body::Body;
@@ -413,6 +452,7 @@ async fn a_waiting_call_holds_up_nothing_and_its_progress_comes_through_at_once(
         .env("EB_MCP_TOKEN", "t0k3n")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        .kill_on_drop(true)
         .spawn()
         .unwrap();
     let mut stdin = child.stdin.take().unwrap();
@@ -421,27 +461,27 @@ async fn a_waiting_call_holds_up_nothing_and_its_progress_comes_through_at_once(
         .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n")
         .await
         .unwrap();
-    assert!(out.next_line().await.unwrap().unwrap().contains("\"id\":1"));
+    assert!(line(&mut out).await.contains("\"id\":1"));
     stdin
         .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"mutatie_toevoegen\"}}\n")
         .await
         .unwrap();
-    let progress = out.next_line().await.unwrap().unwrap();
+    let progress = line(&mut out).await;
     assert!(progress.contains("notifications/progress"), "{progress}");
     stdin
         .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}\n")
         .await
         .unwrap();
-    let list = out.next_line().await.unwrap().unwrap();
+    let list = line(&mut out).await;
     assert!(
         list.contains("\"id\":3"),
         "the later request is not held up: {list}"
     );
     release.send(()).unwrap();
-    let call = out.next_line().await.unwrap().unwrap();
+    let call = line(&mut out).await;
     assert!(call.contains("\"id\":2"), "{call}");
     drop(stdin);
-    child.wait().await.unwrap();
+    ended(&mut child).await;
     assert!(
         bridged.lock().unwrap().iter().all(|h| h == "1"),
         "every request says it comes through the bridge"
@@ -497,6 +537,7 @@ async fn a_call_whose_stream_ends_without_its_answer_is_answered_by_the_bridge()
         .env("EB_MCP_TOKEN", "t0k3n")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        .kill_on_drop(true)
         .spawn()
         .unwrap();
     let mut stdin = child.stdin.take().unwrap();
@@ -505,15 +546,14 @@ async fn a_call_whose_stream_ends_without_its_answer_is_answered_by_the_bridge()
         .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n")
         .await
         .unwrap();
-    assert!(out.next_line().await.unwrap().unwrap().contains("\"id\":1"));
+    assert!(line(&mut out).await.contains("\"id\":1"));
     stdin
         .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"mutatie_toevoegen\"}}\n")
         .await
         .unwrap();
-    let progress = out.next_line().await.unwrap().unwrap();
+    let progress = line(&mut out).await;
     assert!(progress.contains("notifications/progress"), "{progress}");
-    let cut: serde_json::Value =
-        serde_json::from_str(&out.next_line().await.unwrap().unwrap()).unwrap();
+    let cut: serde_json::Value = serde_json::from_str(&line(&mut out).await).unwrap();
     assert_eq!(cut["id"], 2);
     let message = cut["error"]["message"].as_str().unwrap();
     assert!(
@@ -527,15 +567,18 @@ async fn a_call_whose_stream_ends_without_its_answer_is_answered_by_the_bridge()
         .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{}}\n{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}\n")
         .await
         .unwrap();
-    let list = out.next_line().await.unwrap().unwrap();
+    let list = line(&mut out).await;
     assert!(
         list.contains("\"id\":3") && list.contains("tools"),
         "{list}"
     );
     drop(stdin);
-    child.wait().await.unwrap();
+    ended(&mut child).await;
     assert!(
-        out.next_line().await.unwrap().is_none(),
+        within("the end of the bridge's output", out.next_line())
+            .await
+            .unwrap()
+            .is_none(),
         "nothing more was written"
     );
 }
