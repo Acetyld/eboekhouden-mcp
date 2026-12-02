@@ -770,7 +770,26 @@ fn reads_what_was_settled_and_what_stays_open() {
         let unknown = verrekend(&answer, &posten, Some(&[]));
         assert_eq!(unknown["uitkomst"], "onbekend");
         assert!(unknown["let_op"].as_str().unwrap().contains("niet opnieuw"));
+        assert!(
+            unknown["voor_de_gebruiker"]
+                .as_str()
+                .unwrap()
+                .contains("niet zeker")
+        );
     }
+    // No answer at all (a timeout): unknown as well, with the error and what is open now.
+    let silent = verrekening_onbekend(
+        "e-Boekhouden antwoordde niet op tijd",
+        &posten,
+        Some(&[post("F01195", 7, 12.1)]),
+    );
+    assert_eq!(silent["uitkomst"], "onbekend");
+    assert_eq!(silent["fout"], "e-Boekhouden antwoordde niet op tijd");
+    assert_eq!(
+        silent["na_het_verrekenen"],
+        json!([{"factuur": "F01195", "nog_open": 12.1}, {"factuur": "F01228", "nog_open": 0.0}])
+    );
+    assert!(silent["let_op"].as_str().unwrap().contains("niet op tijd"));
 }
 
 #[test]
@@ -915,6 +934,10 @@ mod end_to_end {
                     };
                     seen.lock().unwrap().push((what, body));
                     if let Some(answer) = answers.lock().unwrap().get(&format!("{method} {path}")) {
+                        // `{"__status": 500}` stands for an answer with that status and no body.
+                        if let Some(status) = answer.get("__status").and_then(Value::as_u64) {
+                            return axum::http::StatusCode::from_u16(status as u16).unwrap().into_response();
+                        }
                         return axum::Json(answer.clone()).into_response();
                     }
                     let answer = match (method.as_str(), path.as_str()) {
@@ -1528,6 +1551,51 @@ mod end_to_end {
         );
         seen.lock().unwrap().clear();
 
+        // e-Boekhouden gives no answer that says what happened (a server error, as a timeout would be): the two
+        // mutaties may be booked, so the history says unknown and not failed, with where the user looks first.
+        answers.lock().unwrap().insert(
+            "POST openpost/verrekenen".to_owned(),
+            json!({"__status": 500}),
+        );
+        let (_, text) = client.call("openposten_verrekenen", paar.clone()).await;
+        let id = waiting_id(&text);
+        assert!(state.approvals.decide(id, true, 1));
+        assert_eq!(settled(&state, id).await, Status::Unknown);
+        assert_eq!(changes().len(), 1, "sent once, never a second time");
+        let note = state.approvals.get(id).unwrap().record.note.unwrap();
+        assert!(
+            note.contains("niet zeker") && note.contains("open posten"),
+            "{note}"
+        );
+        let (_, text) = client
+            .call("akkoord_status", json!({"voorstel_id": id}))
+            .await;
+        let status: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(status["status"], "onbekend", "{status}");
+        assert_eq!(
+            status["resultaat"]["data"]["uitkomst"], "onbekend",
+            "{status}"
+        );
+        assert_eq!(
+            status["resultaat"]["data"]["na_het_verrekenen"],
+            json!([{"factuur": "F001", "nog_open": 100.0}, {"factuur": "C001", "nog_open": -100.0}]),
+            "{status}"
+        );
+        // It refuses in words: then nothing is booked and it is an error.
+        answers.lock().unwrap().insert(
+            "POST openpost/verrekenen".to_owned(),
+            json!({"__status": 403}),
+        );
+        let (_, text) = client.call("openposten_verrekenen", paar.clone()).await;
+        let id = waiting_id(&text);
+        assert!(state.approvals.decide(id, true, 1));
+        assert_eq!(settled(&state, id).await, Status::Failed);
+        answers.lock().unwrap().insert(
+            "POST openpost/verrekenen".to_owned(),
+            json!({"mutatieNummer1": "9993", "mutatieId1": 501, "mutatieNummer2": "9994", "mutatieId2": 502}),
+        );
+        seen.lock().unwrap().clear();
+
         // A payment or credit booked while the proposal waited: the open posten are read again after the
         // approval, and the verrekening the user approved for other amounts does not go out.
         let (_, text) = client.call("openposten_verrekenen", paar).await;
@@ -1644,8 +1712,20 @@ mod end_to_end {
         let (_, text) = client.call("aanmaning_versturen", reminder.clone()).await;
         let id = waiting_id(&text);
         assert!(state.approvals.decide(id, true, 1));
-        assert_eq!(settled(&state, id).await, Status::Done);
+        assert_eq!(settled(&state, id).await, Status::Unknown);
+        assert!(
+            state
+                .approvals
+                .get(id)
+                .unwrap()
+                .record
+                .note
+                .unwrap()
+                .contains("historie"),
+            "the history says where to look"
+        );
         let status = status_of(id).await;
+        assert_eq!(status["status"], "onbekend", "{status}");
         assert_eq!(
             status["resultaat"]["data"]["uitkomst"], "onbekend",
             "{status}"

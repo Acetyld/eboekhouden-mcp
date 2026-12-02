@@ -1970,12 +1970,17 @@ impl EbMcp {
                     .log
                     .finish_mcp(run.id, Outcome::Ok, Some(&value), None);
                 if let Some(id) = proposal {
-                    self.state.approvals.finish_noted(
-                        id,
-                        Ok(&value),
-                        missed(&value["data"]).or_else(|| afschrift::missed(&value["data"])),
-                        now,
-                    );
+                    match outcome_unknown(&value["data"]) {
+                        Some(note) => self.state.approvals.finish_unknown(id, &value, note, now),
+                        None => self.state.approvals.finish_noted(
+                            id,
+                            Ok(&value),
+                            missed(&value["data"])
+                                .or_else(|| afschrift::missed(&value["data"]))
+                                .or_else(|| not_sent_to_bank(&value["data"])),
+                            now,
+                        ),
+                    }
                 }
                 CallToolResult::success(vec![ContentBlock::text(value.to_string())])
             }
@@ -2576,6 +2581,44 @@ fn missed(data: &Value) -> Option<String> {
     )
 }
 
+/// The words for the history when a tool answered that it does not know whether its change happened
+/// (`data.uitkomst` is `onbekend`): where the tool says the user should look (`voor_de_gebruiker`), or a plain
+/// line without it.
+fn outcome_unknown(data: &Value) -> Option<String> {
+    if data.get("uitkomst").and_then(Value::as_str) != Some("onbekend") {
+        return None;
+    }
+    Some(
+        data.get("voor_de_gebruiker")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .unwrap_or("Of dit in e-Boekhouden is uitgevoerd, is niet zeker. Kijk daar eerst voordat het opnieuw wordt geprobeerd.")
+            .to_owned(),
+    )
+}
+
+/// What did not come of a payment file that was made and should have gone to the bank (`naar_bank`): it was
+/// not sent, or nobody knows. The file itself stands, so the change is done with a note.
+fn not_sent_to_bank(data: &Value) -> Option<String> {
+    let bank = data.get("naar_bank")?;
+    let lead = match bank.get("uitkomst").and_then(Value::as_str)? {
+        "niet_verstuurd" => "Het betaalbestand is gemaakt, maar niet naar de bank gestuurd",
+        "onbekend" => {
+            "Het betaalbestand is gemaakt, maar of het naar de bank is gestuurd, is niet zeker"
+        }
+        _ => return None,
+    };
+    Some(
+        match bank.get("voor_de_gebruiker").and_then(Value::as_str) {
+            Some(look) if !look.trim().is_empty() => format!("{lead}. {}", look.trim()),
+            _ => format!(
+                "{lead}. Bied het bestand uit je map zelf bij de bank aan; het hoeft niet opnieuw gemaakt te worden."
+            ),
+        },
+    )
+}
+
 /// Saves `bytes` as `dir/name`, or `dir/name (2).pdf` and on while that name is taken. The file is created new:
 /// an existing file is never overwritten and a symlink with that name is never followed.
 fn write_new(
@@ -3019,7 +3062,7 @@ fn withdrawal_reason(client: &str, reason: Option<&str>) -> String {
 }
 
 /// What the states of `akkoord_status` mean, for the AI client.
-const STATUS_WORDS: &str = "wacht: de gebruiker heeft nog niet geantwoord; bezig: goedgekeurd en de wijziging loopt; uitgevoerd: gedaan, resultaat geeft het antwoord van de tool; mislukt: goedgekeurd maar e-Boekhouden of EB MCP gaf een fout, zie fout; geweigerd: de gebruiker weigerde, of het account ging uit of werd alleen-lezen, er is niets gewijzigd; vervallen: EB MCP startte opnieuw of de inloggegevens van het account veranderden voor er een antwoord was, er is niets gewijzigd. ingetrokken: een AI-client trok het voorstel zelf in met akkoord_intrekken voordat de gebruiker antwoordde, er is niets gewijzigd. teruggestuurd: de gebruiker stuurde het voorstel terug met een opmerking (opmerking_van_de_gebruiker), er is niets gewijzigd; pas het voorstel aan en doe de aanroep opnieuw.";
+const STATUS_WORDS: &str = "wacht: de gebruiker heeft nog niet geantwoord; bezig: goedgekeurd en de wijziging loopt; uitgevoerd: gedaan, resultaat geeft het antwoord van de tool; mislukt: goedgekeurd maar e-Boekhouden of EB MCP gaf een fout, zie fout; onbekend: goedgekeurd en naar e-Boekhouden gestuurd, maar of het is uitgevoerd is niet zeker, resultaat geeft het antwoord van de tool en let_op zegt waar eerst gekeken moet worden; probeer het niet opnieuw voordat dat is gedaan; geweigerd: de gebruiker weigerde, of het account ging uit of werd alleen-lezen, er is niets gewijzigd; vervallen: EB MCP startte opnieuw of de inloggegevens van het account veranderden voor er een antwoord was, er is niets gewijzigd. ingetrokken: een AI-client trok het voorstel zelf in met akkoord_intrekken voordat de gebruiker antwoordde, er is niets gewijzigd. teruggestuurd: de gebruiker stuurde het voorstel terug met een opmerking (opmerking_van_de_gebruiker), er is niets gewijzigd; pas het voorstel aan en doe de aanroep opnieuw.";
 
 /// How many tools the server offers, counted on its tool router.
 pub fn tool_count() -> usize {
@@ -3158,7 +3201,7 @@ impl EbMcp {
     }
 
     #[tool(
-        description = "Hoe het staat met wijzigingen die op het akkoord van de gebruiker in EB MCP wachten of wachtten. Met voorstel_id (uit het antwoord van een tool die iets wijzigt): dat ene voorstel met zijn status, wat er gevraagd is en, zodra het is uitgevoerd, het resultaat of de fout. Zonder voorstel_id: alle voorstellen van de laatste 24 uur met hun status, ook wijzigingen die zonder akkoord zijn doorgevoerd. Statussen: wacht, bezig, uitgevoerd, mislukt, geweigerd, vervallen, ingetrokken, teruggestuurd (de gebruiker stuurde het terug met een opmerking). Leest alleen; vraag niet telkens opnieuw als de status wacht is, de gebruiker beslist in zijn eigen tempo.",
+        description = "Hoe het staat met wijzigingen die op het akkoord van de gebruiker in EB MCP wachten of wachtten. Met voorstel_id (uit het antwoord van een tool die iets wijzigt): dat ene voorstel met zijn status, wat er gevraagd is en, zodra het is uitgevoerd, het resultaat of de fout. Zonder voorstel_id: alle voorstellen van de laatste 24 uur met hun status, ook wijzigingen die zonder akkoord zijn doorgevoerd. Statussen: wacht, bezig, uitgevoerd, mislukt, onbekend (naar e-Boekhouden gestuurd, maar of het is uitgevoerd is niet zeker: kijk eerst voordat je het opnieuw probeert), geweigerd, vervallen, ingetrokken, teruggestuurd (de gebruiker stuurde het terug met een opmerking). Leest alleen; vraag niet telkens opnieuw als de status wacht is, de gebruiker beslist in zijn eigen tempo.",
         annotations(
             title = "Akkoord status",
             read_only_hint = true,
@@ -3247,6 +3290,8 @@ impl EbMcp {
                 match status {
                     approvals::Status::Running | approvals::Status::Done =>
                         "De gebruiker heeft het goedgekeurd; is de wijziging fout, herstel haar dan met een nieuwe wijziging.",
+                    approvals::Status::Unknown =>
+                        "De gebruiker heeft het goedgekeurd en of het is uitgevoerd, is niet zeker: kijk eerst in e-Boekhouden.",
                     _ => "Er is niets gewijzigd in e-Boekhouden.",
                 }
             )),
@@ -6253,6 +6298,45 @@ mod tests {
                 .contains("leeg")
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_history_hears_an_unknown_outcome_and_a_file_that_did_not_reach_the_bank() {
+        // Only the word onbekend counts, and the tool's line for the user goes first.
+        assert_eq!(outcome_unknown(&json!({"uitkomst": "verrekend"})), None);
+        assert_eq!(outcome_unknown(&json!({"mutNr": 4})), None);
+        assert_eq!(
+            outcome_unknown(&json!({"uitkomst": "onbekend", "let_op": "voor de client", "voor_de_gebruiker": " Kijk bij de open posten. "})).as_deref(),
+            Some("Kijk bij de open posten.")
+        );
+        assert!(
+            outcome_unknown(&json!({"uitkomst": "onbekend"}))
+                .unwrap()
+                .contains("niet zeker")
+        );
+        // A made file whose sending failed or is unknown is done, with a note.
+        assert_eq!(not_sent_to_bank(&json!({"uitkomst": "gemaakt"})), None);
+        assert_eq!(
+            not_sent_to_bank(
+                &json!({"uitkomst": "gemaakt", "naar_bank": {"uitkomst": "verstuurd"}})
+            ),
+            None
+        );
+        let not_sent = not_sent_to_bank(
+            &json!({"naar_bank": {"uitkomst": "niet_verstuurd", "let_op": "voor de client"}}),
+        )
+        .unwrap();
+        assert!(
+            not_sent.starts_with("Het betaalbestand is gemaakt, maar niet naar de bank gestuurd.")
+                && not_sent.contains("zelf bij de bank")
+                && !not_sent.contains("voor de client"),
+            "{not_sent}"
+        );
+        let unknown = not_sent_to_bank(&json!({"naar_bank": {"uitkomst": "onbekend", "voor_de_gebruiker": "Kijk in Mijn ING Zakelijk."}})).unwrap();
+        assert!(
+            unknown.contains("niet zeker") && unknown.ends_with("Kijk in Mijn ING Zakelijk."),
+            "{unknown}"
+        );
     }
 
     #[test]

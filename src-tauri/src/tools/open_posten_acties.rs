@@ -19,7 +19,8 @@ use built::{
     aanmaning, accountant, afboeken, afgeboekt, antwoord_onderwerp, berichten_actie, betaalbestand,
     betaalbestand_gemaakt, check_wanted, controle_aanvraag, controle_beoordeling, field,
     find_posten, ing_verzending, is_accountant, moment, naar_ing, nog_zoals_voorgesteld,
-    pick_tegenrekening, relatie_ids, rows, text, verrekend, verrekenen, verzonden,
+    pick_tegenrekening, relatie_ids, rows, text, verrekend, verrekenen, verrekening_onbekend,
+    verzonden,
 };
 
 /// The tools of this part that only read.
@@ -565,7 +566,14 @@ impl EbMcp {
                     "De open posten zijn veranderd terwijl het voorstel wachtte. Er is niets verrekend; bekijk open_posten en doe de aanroep opnieuw".into(),
                 ));
             }
-            let answer = this.change(&run, "POST", "openpost/verrekenen", Some(&built.body)).await?;
+            let answer = match this.change(&run, "POST", "openpost/verrekenen", Some(&built.body)).await {
+                Ok(answer) => Ok(answer),
+                Err(Halt::Error(e) | Halt::Refused(e)) if built::zeker_niet_gedaan(&e) => {
+                    return Err(Halt::Error(format!("{e}. Er is niets verrekend")));
+                }
+                // A timeout, a lost connection or a server error: the two mutaties may be booked all the same.
+                Err(Halt::Error(e) | Halt::Refused(e)) => Err(e),
+            };
             // What is open afterwards is read back, so the answer says what e-Boekhouden really did. A failed
             // read does not undo the verrekening, so it is reported as unknown and not as an error.
             let relaties = relatie_ids(posten.iter().map(|p| p.relatie_id));
@@ -574,7 +582,10 @@ impl EbMcp {
                 .await
                 .ok()
                 .map(|open| open.into_iter().flat_map(|(_, posts)| posts).collect());
-            Ok(verrekend(&answer, &posten, open_na.as_deref()))
+            Ok(match answer {
+                Ok(answer) => verrekend(&answer, &posten, open_na.as_deref()),
+                Err(error) => verrekening_onbekend(&error, &posten, open_na.as_deref()),
+            })
         })
         .await
     }
@@ -679,6 +690,7 @@ impl EbMcp {
             let query = vec![("isCreditFactuur".to_owned(), "false".to_owned())];
             let onbekend = |why: &str| json!({
                 "uitkomst": "onbekend",
+                "voor_de_gebruiker": "Of het betaalbestand is gemaakt, is niet zeker. Kijk bij de open posten (te betalen) of er bij de facturen een betaalopdracht staat voordat je het opnieuw laat proberen.",
                 "let_op": format!("Of het betaalbestand is gemaakt, is niet zeker ({why}). Probeer het niet opnieuw voordat je met open_posten (soort crediteuren, kolom lastBeDatum) hebt gekeken of er bij deze facturen een betaalopdracht staat, en vertel de gebruiker dat de uitkomst onbekend is."),
             });
             let answer = match this.change_query(&run, "POST", "openpost/export/betaalbestand", &query, Some(&built.body)).await {

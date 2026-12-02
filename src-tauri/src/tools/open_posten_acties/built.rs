@@ -675,12 +675,13 @@ pub(super) fn nog_zoals_voorgesteld(voorgesteld: &[Post], nu: &[Post]) -> Result
 /// The refusal for any other number of open posten than two, as e-Boekhouden's own screen gives it.
 pub(super) const TWEE_POSTEN: &str = "Geef precies twee open posten: e-Boekhouden verrekent er twee met elkaar. Verreken meer posten per paar, in aparte aanroepen";
 
-/// What e-Boekhouden answered on `openpost/verrekenen`, with what is still open afterwards (`open_na`: the open
-/// posten of the relatie read again, or `None` when that read failed). An answer without both mutatie numbers is
-/// an unknown outcome, never a plain error: the two mutaties may have been booked, and booking them twice is
-/// worse than looking first.
-pub(super) fn verrekend(answer: &Value, posten: &[Post], open_na: Option<&[Post]>) -> Value {
-    let nog_open: Vec<Value> = posten
+/// What the history tells the user when nobody knows whether a verrekening was booked.
+const VERREKENING_ONBEKEND: &str = "Of de verrekening is geboekt, is niet zeker. Kijk bij de open posten en de mutaties van de relatie voordat je het opnieuw laat proberen.";
+
+/// What is still open of each of the two after a verrekening, from the open posten read again (`None`: that
+/// read failed). An invoice that is no longer in the list is open for nothing.
+fn nog_open_na(posten: &[Post], open_na: Option<&[Post]>) -> Vec<Value> {
+    posten
         .iter()
         .map(|post| {
             let open = match open_na {
@@ -693,7 +694,33 @@ pub(super) fn verrekend(answer: &Value, posten: &[Post], open_na: Option<&[Post]
             };
             json!({"factuur": post.factuur, "nog_open": open})
         })
-        .collect();
+        .collect()
+}
+
+/// The answer when `openpost/verrekenen` gave no answer that says what happened (`error`: a timeout, a lost
+/// connection, a server error): e-Boekhouden may have booked the two mutaties all the same, so this is an
+/// unknown outcome and never a plain error. What is open now is given with it, so the AI client can see whether
+/// the two amounts moved.
+pub(super) fn verrekening_onbekend(
+    error: &str,
+    posten: &[Post],
+    open_na: Option<&[Post]>,
+) -> Value {
+    json!({
+        "uitkomst": "onbekend",
+        "fout": error,
+        "na_het_verrekenen": nog_open_na(posten, open_na),
+        "let_op": format!("e-Boekhouden gaf geen bruikbaar antwoord op het verrekenen ({error}). De verrekening kan dus al geboekt zijn. Probeer het niet opnieuw voordat de open posten (open_posten, zie ook na_het_verrekenen) en de mutaties van de relatie zijn bekeken, en vertel de gebruiker dat de uitkomst onbekend is."),
+        "voor_de_gebruiker": VERREKENING_ONBEKEND,
+    })
+}
+
+/// What e-Boekhouden answered on `openpost/verrekenen`, with what is still open afterwards (`open_na`: the open
+/// posten of the relatie read again, or `None` when that read failed). An answer without both mutatie numbers is
+/// an unknown outcome, never a plain error: the two mutaties may have been booked, and booking them twice is
+/// worse than looking first.
+pub(super) fn verrekend(answer: &Value, posten: &[Post], open_na: Option<&[Post]>) -> Value {
+    let nog_open = nog_open_na(posten, open_na);
     let (nr1, nr2) = (
         text(answer, "mutatieNummer1"),
         text(answer, "mutatieNummer2"),
@@ -706,6 +733,7 @@ pub(super) fn verrekend(answer: &Value, posten: &[Post], open_na: Option<&[Post]
             "antwoord_van_e_boekhouden": answer,
             "na_het_verrekenen": nog_open,
             "let_op": "e-Boekhouden nam de opdracht aan maar gaf geen twee mutatienummers terug. De verrekening kan dus al geboekt zijn. Probeer het niet opnieuw voordat de open posten (open_posten) en de mutaties van de relatie zijn bekeken, en vertel de gebruiker dat de uitkomst onbekend is.",
+            "voor_de_gebruiker": VERREKENING_ONBEKEND,
         });
     }
     // The bundle does not say which of the two mutaties belongs to which invoice, so they are not paired here.
@@ -1015,6 +1043,7 @@ pub(super) fn naar_ing(
     json!({
         "uitkomst": "onbekend",
         "bank": "ING",
+        "voor_de_gebruiker": "Kijk in Mijn ING Zakelijk of de batch er staat voordat je het bestand opnieuw laat maken of versturen.",
         "let_op": format!(
             "Of het bestand bij ING is aangekomen, is niet zeker ({}). Probeer het niet opnieuw: laat de gebruiker eerst in Mijn ING Zakelijk kijken of de batch er staat.",
             error.unwrap_or("de pagina van e-Boekhouden zei niet dat de verzending is voltooid")
@@ -1047,6 +1076,7 @@ pub(super) fn verzonden(answer: &Value) -> Result<Value, String> {
             "uitkomst": "onbekend",
             "antwoord_van_e_boekhouden": answer,
             "let_op": "e-Boekhouden nam de opdracht aan maar zei niet hoeveel herinneringen er zijn verstuurd. Er kan dus al e-mail zijn verstuurd. Probeer het niet opnieuw voordat de historie (aanmaning_historie per factuur) is bekeken, en vertel de gebruiker dat de uitkomst onbekend is.",
+            "voor_de_gebruiker": "Of de herinneringen zijn verstuurd, is niet zeker. Kijk in de historie van de facturen bij de open posten voordat je het opnieuw laat proberen.",
         })),
     }
 }

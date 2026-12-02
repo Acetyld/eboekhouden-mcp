@@ -364,6 +364,8 @@ function outcome(record: ApprovalRecord): { tone: 'ok' | 'warn' | 'bad' | 'info'
     // A change that left a part undone (a booking without its attachment) says what, so it does not pass for whole.
     case 'done': return record.note ? { tone: 'warn', text: record.note } : { tone: 'ok', text: 'Uitgevoerd in e-Boekhouden.' }
     case 'failed': return { tone: 'bad', text: `Mislukt: ${record.error ?? 'e-Boekhouden gaf geen reden.'}` }
+    // Neither done nor failed: the note says where to look first.
+    case 'unknown': return { tone: 'warn', text: record.note ?? 'Of dit in e-Boekhouden is uitgevoerd, is niet zeker. Kijk daar eerst voordat je het opnieuw laat proberen.' }
     // The reason says whether anything went out: a change that was cut off while it ran may be half done.
     case 'refused': return { tone: 'off', text: record.error ?? 'Geweigerd. Er is niets gewijzigd in e-Boekhouden.' }
     // The reason names the client and what it gave as its reason.
