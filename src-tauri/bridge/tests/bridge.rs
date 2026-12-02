@@ -346,19 +346,28 @@ async fn says_to_start_eb_mcp_when_there_is_no_token() {
     std::fs::remove_dir_all(&home).unwrap();
 }
 
-/// A tool call that waits (for the user's approval in EB MCP) sends progress events and answers much later; a
-/// request sent after it must get its answer first, and the progress must reach the client before the answer.
 /// How long a step of a conversation with the bridge may take. Far more than it needs: a step that takes this
 /// long hangs, and the test then fails and says where, in place of holding up the whole run for good.
 const STEP: std::time::Duration = std::time::Duration::from_secs(20);
 
-/// `step`, or a failure that names it when it does not end within `STEP`.
-async fn within<T>(what: &str, step: impl std::future::Future<Output = T>) -> T {
+/// What the mock server of a test was asked, in order: the method of each request as it came in and again when
+/// its answer was handed to the HTTP layer. A step that hangs prints it, so the failure tells whether the request
+/// reached the server at all and whether the server answered: the bridge, the server and the test each wait on
+/// another, and without this a hang does not say which of them stopped.
+type Trace = Arc<Mutex<Vec<String>>>;
+
+fn note(trace: &Trace, what: impl Into<String>) {
+    trace.lock().unwrap().push(what.into());
+}
+
+/// `step`, or a failure that names it and shows `trace` when it does not end within `STEP`.
+async fn within<T>(what: &str, trace: &Trace, step: impl std::future::Future<Output = T>) -> T {
     match tokio::time::timeout(STEP, step).await {
         Ok(done) => done,
         Err(_) => panic!(
-            "no {what} within {} s: the bridge or the test hangs here",
-            STEP.as_secs()
+            "no {what} within {} s: the bridge or the test hangs here. The mock server saw: {:?}",
+            STEP.as_secs(),
+            trace.lock().unwrap()
         ),
     }
 }
@@ -367,37 +376,52 @@ async fn within<T>(what: &str, step: impl std::future::Future<Output = T>) -> T 
 #[track_caller]
 fn line<'a>(
     out: &'a mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    trace: &'a Trace,
 ) -> impl std::future::Future<Output = String> + 'a {
     let at = std::panic::Location::caller();
     async move {
-        within(
+        let line = within(
             &format!("line from the bridge (asked at line {})", at.line()),
+            trace,
             out.next_line(),
         )
         .await
         .unwrap()
-        .expect("the bridge closed its output")
+        .expect("the bridge closed its output");
+        note(
+            trace,
+            format!("test read: {}", line.chars().take(60).collect::<String>()),
+        );
+        line
     }
 }
 
 /// Waits for the bridge to stop after its input was closed.
-async fn ended(child: &mut tokio::process::Child) {
-    within("end of the bridge after its input closed", child.wait())
-        .await
-        .unwrap();
+async fn ended(child: &mut tokio::process::Child, trace: &Trace) {
+    within(
+        "end of the bridge after its input closed",
+        trace,
+        child.wait(),
+    )
+    .await
+    .unwrap();
 }
 
+/// A tool call that waits (for the user's approval in EB MCP) sends progress events and answers much later; a
+/// request sent after it must get its answer first, and the progress must reach the client before the answer.
 #[tokio::test]
 async fn a_waiting_call_holds_up_nothing_and_its_progress_comes_through_at_once() {
     use axum::body::Body;
     let bridged = Arc::new(Mutex::new(Vec::<String>::new()));
     let seen = bridged.clone();
+    let trace = Trace::default();
+    let traced = trace.clone();
     let (release, released) = tokio::sync::oneshot::channel::<()>();
     let released = Arc::new(tokio::sync::Mutex::new(Some(released)));
     let app = Router::new().route(
         "/mcp",
         post(move |headers: HeaderMap, body: String| {
-            let (seen, released) = (seen.clone(), released.clone());
+            let (seen, released, trace) = (seen.clone(), released.clone(), traced.clone());
             async move {
                 seen.lock().unwrap().push(
                     headers
@@ -408,7 +432,10 @@ async fn a_waiting_call_holds_up_nothing_and_its_progress_comes_through_at_once(
                 );
                 let message: serde_json::Value = serde_json::from_str(&body).unwrap();
                 let id = message["id"].clone();
+                let asked = format!("{} {id}", message["method"].as_str().unwrap_or("(answer)"));
+                note(&trace, format!("server got: {asked}"));
                 let sse = |body: Body| {
+                    note(&trace, format!("server answers: {asked}"));
                     axum::response::Response::builder()
                         .header("content-type", "text/event-stream")
                         .header("mcp-session-id", "s-1")
@@ -461,27 +488,27 @@ async fn a_waiting_call_holds_up_nothing_and_its_progress_comes_through_at_once(
         .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n")
         .await
         .unwrap();
-    assert!(line(&mut out).await.contains("\"id\":1"));
+    assert!(line(&mut out, &trace).await.contains("\"id\":1"));
     stdin
         .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"mutatie_toevoegen\"}}\n")
         .await
         .unwrap();
-    let progress = line(&mut out).await;
+    let progress = line(&mut out, &trace).await;
     assert!(progress.contains("notifications/progress"), "{progress}");
     stdin
         .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}\n")
         .await
         .unwrap();
-    let list = line(&mut out).await;
+    let list = line(&mut out, &trace).await;
     assert!(
         list.contains("\"id\":3"),
         "the later request is not held up: {list}"
     );
     release.send(()).unwrap();
-    let call = line(&mut out).await;
+    let call = line(&mut out, &trace).await;
     assert!(call.contains("\"id\":2"), "{call}");
     drop(stdin);
-    ended(&mut child).await;
+    ended(&mut child, &trace).await;
     assert!(
         bridged.lock().unwrap().iter().all(|h| h == "1"),
         "every request says it comes through the bridge"
@@ -493,12 +520,19 @@ async fn a_waiting_call_holds_up_nothing_and_its_progress_comes_through_at_once(
 #[tokio::test]
 async fn a_call_whose_stream_ends_without_its_answer_is_answered_by_the_bridge() {
     use axum::body::Body;
+    let trace = Trace::default();
+    let traced = trace.clone();
     let app = Router::new().route(
         "/mcp",
-        post(move |body: String| async move {
+        post(move |body: String| {
+            let trace = traced.clone();
+            async move {
             let message: serde_json::Value = serde_json::from_str(&body).unwrap();
             let id = message["id"].clone();
+            let asked = format!("{} {id}", message["method"].as_str().unwrap_or("(answer)"));
+            note(&trace, format!("server got: {asked}"));
             let sse = |body: String| {
+                note(&trace, format!("server answers: {asked}"));
                 axum::response::Response::builder()
                     .header("content-type", "text/event-stream")
                     .header("mcp-session-id", "s-1")
@@ -520,10 +554,14 @@ async fn a_call_whose_stream_ends_without_its_answer_is_answered_by_the_bridge()
                     serde_json::json!({"jsonrpc": "2.0", "id": id, "result": {"tools": []}})
                 )),
                 // The client's answer to a request of EB MCP: accepted, with nothing in return.
-                None => axum::response::Response::builder()
-                    .status(202)
-                    .body(Body::empty())
-                    .unwrap(),
+                None => {
+                    note(&trace, format!("server answers: {asked}"));
+                    axum::response::Response::builder()
+                        .status(202)
+                        .body(Body::empty())
+                        .unwrap()
+                }
+            }
             }
         }),
     );
@@ -546,14 +584,14 @@ async fn a_call_whose_stream_ends_without_its_answer_is_answered_by_the_bridge()
         .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n")
         .await
         .unwrap();
-    assert!(line(&mut out).await.contains("\"id\":1"));
+    assert!(line(&mut out, &trace).await.contains("\"id\":1"));
     stdin
         .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"mutatie_toevoegen\"}}\n")
         .await
         .unwrap();
-    let progress = line(&mut out).await;
+    let progress = line(&mut out, &trace).await;
     assert!(progress.contains("notifications/progress"), "{progress}");
-    let cut: serde_json::Value = serde_json::from_str(&line(&mut out).await).unwrap();
+    let cut: serde_json::Value = serde_json::from_str(&line(&mut out, &trace).await).unwrap();
     assert_eq!(cut["id"], 2);
     let message = cut["error"]["message"].as_str().unwrap();
     assert!(
@@ -567,15 +605,15 @@ async fn a_call_whose_stream_ends_without_its_answer_is_answered_by_the_bridge()
         .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{}}\n{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}\n")
         .await
         .unwrap();
-    let list = line(&mut out).await;
+    let list = line(&mut out, &trace).await;
     assert!(
         list.contains("\"id\":3") && list.contains("tools"),
         "{list}"
     );
     drop(stdin);
-    ended(&mut child).await;
+    ended(&mut child, &trace).await;
     assert!(
-        within("the end of the bridge's output", out.next_line())
+        within("the end of the bridge's output", &trace, out.next_line())
             .await
             .unwrap()
             .is_none(),
