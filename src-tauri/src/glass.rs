@@ -315,10 +315,13 @@ mod platform {
         else {
             return;
         };
-        // SAFETY: main thread (checked above). +windowBackgroundColor returns the system's dynamic window colour, which
+        // The colour of the content (white, or the dark content grey), not the grey window colour: on macOS 26 the
+        // sidebar's glass floats over the content, so the strip around the card is the content's own background and
+        // no edge shows between the two. The page paints no background of its own (AppShell.vue).
+        // SAFETY: main thread (checked above). +textBackgroundColor returns the system's dynamic content colour, which
         // follows the window's appearance. -setBackgroundColor: is NSWindow's setter and takes an NSColor (nil allowed).
         unsafe {
-            let color: Option<Retained<AnyObject>> = msg_send![color_class, windowBackgroundColor];
+            let color: Option<Retained<AnyObject>> = msg_send![color_class, textBackgroundColor];
             let _: () = msg_send![ns_window, setBackgroundColor: color.as_deref()];
         }
     }
