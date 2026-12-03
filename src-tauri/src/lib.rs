@@ -231,6 +231,63 @@ pub(crate) fn hide_unfocused_panel(app: &AppHandle) {
     }
 }
 
+/// The user left the open panel (it lost the focus, or they clicked outside EB MCP): it hides, as a menu does. Not
+/// during a sign-in, which takes the focus itself; `hide_unfocused_panel` closes it when that sign-in ends. The moment
+/// is kept, so the tray click that caused it does not open the panel again (`PANEL_REOPEN_GUARD`).
+fn hide_left_panel(app: &AppHandle) {
+    let Some(panel) = app.get_webview_window(PANEL) else {
+        return;
+    };
+    if app
+        .try_state::<Arc<Signins>>()
+        .is_some_and(|signins| signins.any_running())
+        || !panel.is_visible().unwrap_or(false)
+    {
+        return;
+    }
+    let _ = panel.hide();
+    if let Some(hidden) = app.try_state::<PanelHidden>() {
+        *hidden.0.lock().unwrap() = Some(Instant::now());
+    }
+}
+
+/// Mouse clicks outside EB MCP, which macOS reports to an app that asks for them.
+#[cfg(target_os = "macos")]
+mod outside_clicks {
+    use std::ptr::NonNull;
+
+    use block2::RcBlock;
+    use objc2::msg_send;
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyClass, AnyObject};
+
+    /// `NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown | NSEventMaskOtherMouseDown`.
+    const MOUSE_DOWN: u64 = (1 << 1) | (1 << 3) | (1 << 25);
+
+    /// Calls `on_click`, on the main thread, for every mouse button pressed in another app, on the desktop or in the
+    /// menu bar, for as long as the app runs. Clicks in EB MCP's own windows and on its own menu-bar icon are not
+    /// reported: a global monitor only sees events meant for others. Mouse events need no permission from the user.
+    pub fn watch(on_click: impl Fn() + 'static) {
+        let Some(events) = AnyClass::get(c"NSEvent") else {
+            return;
+        };
+        let handler = RcBlock::new(move |_event: NonNull<AnyObject>| on_click());
+        // SAFETY: +addGlobalMonitorForEventsMatchingMask:handler: takes an NSEventMask (an unsigned 64-bit integer)
+        // and a block that gets the NSEvent and returns nothing; AppKit copies the block. It returns the monitor
+        // object, or nil.
+        let monitor: Option<Retained<AnyObject>> = unsafe {
+            msg_send![events, addGlobalMonitorForEventsMatchingMask: MOUSE_DOWN, handler: &*handler]
+        };
+        match monitor {
+            // Never removed: the panel can open at any moment until the app quits.
+            Some(monitor) => std::mem::forget(monitor),
+            None => log::warn!(
+                "no monitor for clicks outside EB MCP; the panel closes on focus loss only"
+            ),
+        }
+    }
+}
+
 /// Saving checks the account right away by signing in once through e-Boekhouden's API (signin.rs).
 #[tauri::command]
 fn account_add(
@@ -1892,23 +1949,20 @@ pub fn run() {
             // The panel closes when it loses the focus, like a menu. Not during a sign-in: Touch ID
             // and 1Password's prompt take the focus, and the panel shows how the sign-in goes.
             if let Some(panel) = app.get_webview_window(PANEL) {
-                let handle = panel.clone();
+                let handle = app.handle().clone();
                 panel.on_window_event(move |event| {
                     if let WindowEvent::Focused(false) = event {
-                        let app = handle.app_handle();
-                        if app
-                            .try_state::<Arc<Signins>>()
-                            .is_some_and(|signins| signins.any_running())
-                            || !handle.is_visible().unwrap_or(false)
-                        {
-                            return;
-                        }
-                        let _ = handle.hide();
-                        if let Some(hidden) = app.try_state::<PanelHidden>() {
-                            *hidden.0.lock().unwrap() = Some(Instant::now());
-                        }
+                        hide_left_panel(&handle);
                     }
                 });
+            }
+            // macOS does not always hand the focus to an app that is not in front (activation is a request since
+            // macOS 14), and a panel that never had the focus never loses it. So a click anywhere outside EB MCP
+            // closes the panel too, whether it had the focus or not.
+            #[cfg(target_os = "macos")]
+            {
+                let handle = app.handle().clone();
+                outside_clicks::watch(move || hide_left_panel(&handle));
             }
             Ok(())
         })
@@ -1919,6 +1973,12 @@ pub fn run() {
             {
                 api.prevent_close();
                 let _ = window.hide();
+            }
+            // A click in the main window leaves the panel too, also when the panel never had the focus to lose.
+            if window.label() == MAIN
+                && let WindowEvent::Focused(true) = event
+            {
+                hide_left_panel(window.app_handle());
             }
             // Gone for good (the app quits): its glass views are forgotten without touching the window.
             if let WindowEvent::Destroyed = event {
