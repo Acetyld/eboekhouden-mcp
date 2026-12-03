@@ -2972,13 +2972,32 @@ pub struct AbonnementToevoegenArgs {
     pub kenmerk: Option<String>,
     /// Tijdelijk niet factureren.
     pub niet_factureren: Option<bool>,
+    /// E-mailsjabloon voor facturen (id uit emailsjablonen), waarmee e-Boekhouden de facturen van dit abonnement mailt.
+    pub email_sjabloon_id: Option<u64>,
+    /// Automatisch factureren, verwerken en versturen: e-Boekhouden maakt op de prolongatiedatum zelf de factuur, verwerkt hem en mailt hem met het e-mailsjabloon. Aan kan alleen met een e-mailsjabloon.
+    pub automatisch: Option<bool>,
+    /// Opmerking bij het abonnement (alleen intern, komt niet op de factuur).
+    pub opmerking: Option<String>,
     /// Naam van het account in EB MCP, zoals status hem noemt. Verplicht zodra er meer dan één account in EB MCP staat.
     pub account: Option<String>,
 }
 
+/// An e-mail template as a proposal shows it: its name, with its id.
+fn sjabloon_label(id: u64, naam: Option<&str>) -> String {
+    match naam.map(str::trim).filter(|n| !n.is_empty()) {
+        Some(naam) => format!("{naam} ({id})"),
+        None => id.to_string(),
+    }
+}
+
+/// Automatic invoicing mails each invoice, so e-Boekhouden's form only offers it with an e-mail template.
+const AUTOMATISCH_ZONDER_SJABLOON: &str = "Automatisch factureren mailt de factuur, dus het abonnement heeft een e-mailsjabloon nodig: geef email_sjabloon_id mee";
+
+/// `email_naam` is the name of `args.email_sjabloon_id`, which the caller checked against the invoice e-mail templates.
 pub fn abonnement_nieuw(
     args: &AbonnementToevoegenArgs,
     sjabloon_id: u64,
+    email_naam: Option<&str>,
     vandaag: Date,
     books: &Books,
 ) -> Result<Built, String> {
@@ -3027,10 +3046,30 @@ pub fn abonnement_nieuw(
     if args.niet_factureren == Some(true) {
         factuur.insert("geenFactuur".into(), json!(true));
     }
+    let email = args.email_sjabloon_id.filter(|id| *id > 0);
+    let automatisch = args.automatisch == Some(true);
+    if automatisch && email.is_none() {
+        return Err(AUTOMATISCH_ZONDER_SJABLOON.into());
+    }
+    if let Some(id) = email {
+        factuur.insert("emailSjabloonId".into(), json!(id));
+    }
+    if automatisch {
+        // As the form sends it when "Automatisch factureren, verwerken en versturen" is ticked.
+        factuur.insert("autoVerwerk".into(), json!(true));
+        factuur.insert("autoVerwerkMethod".into(), json!(0));
+    }
+    let mut extra = Map::new();
+    if let Some(opmerking) = text(&args.opmerking) {
+        extra.insert("opmerking".into(), json!(opmerking));
+    }
+    extra.insert("startDatum".into(), date_object(start));
+    extra.insert("expiratieDatum".into(), date_object(prolongatie));
+    extra.insert("per".into(), json!(args.per.code()));
     let body = json!({
         "factuur": factuur,
         "factuurItems": {"insert": items, "update": [], "delete": []},
-        "factuurExtra": {"startDatum": date_object(start), "expiratieDatum": date_object(prolongatie), "per": args.per.code()},
+        "factuurExtra": extra,
     });
     let mut lines = vec![
         line("Relatie", format!("id {}", args.relatie_id)),
@@ -3043,6 +3082,18 @@ pub fn abonnement_nieuw(
     lines.extend(item_lines);
     if args.niet_factureren == Some(true) {
         lines.push(line("Factureren", "tijdelijk niet"));
+    }
+    if let Some(id) = email {
+        lines.push(line("E-mailsjabloon", sjabloon_label(id, email_naam)));
+    }
+    if automatisch {
+        lines.push(line(
+            "Automatisch factureren, verwerken en versturen",
+            "aan",
+        ));
+    }
+    if let Some(opmerking) = text(&args.opmerking) {
+        lines.push(line("Opmerking", opmerking));
     }
     Ok(Built {
         body,
@@ -3069,6 +3120,12 @@ pub struct AbonnementWijzigenArgs {
     pub kenmerk: Option<String>,
     /// Tijdelijk niet factureren aan of uit.
     pub niet_factureren: Option<bool>,
+    /// E-mailsjabloon voor facturen (id uit emailsjablonen), waarmee e-Boekhouden de facturen van dit abonnement mailt. 0 haalt het weg.
+    pub email_sjabloon_id: Option<u64>,
+    /// Automatisch factureren, verwerken en versturen: e-Boekhouden maakt op de prolongatiedatum zelf de factuur, verwerkt hem en mailt hem met het e-mailsjabloon. Aan kan alleen met een e-mailsjabloon.
+    pub automatisch: Option<bool>,
+    /// Opmerking bij het abonnement (alleen intern, komt niet op de factuur). Een lege tekst haalt hem weg; weglaten laat hem staan.
+    pub opmerking: Option<String>,
     /// Prijzen incl of excl btw. Alleen samen met `regels`.
     pub bedragen: Option<InEx>,
     /// Vervangt alle regels van het abonnement. Laat weg om ze te houden. Voor één of enkele regels zijn regels_toevoegen, regels_wijzigen en regels_verwijderen veiliger: die laten de andere regels onaangeraakt.
@@ -3083,11 +3140,14 @@ pub struct AbonnementWijzigenArgs {
     pub account: Option<String>,
 }
 
+/// `email_naam` is the name of `args.email_sjabloon_id` when that is set above 0, checked by the caller against the
+/// invoice e-mail templates.
 pub fn abonnement_gewijzigd(
     args: &AbonnementWijzigenArgs,
     now: &Value,
     extra: &Value,
     items: &Value,
+    email_naam: Option<&str>,
     books: &Books,
 ) -> Result<Built, String> {
     let mut factuur = factuur_kept(now, "dit abonnement")?;
@@ -3171,6 +3231,63 @@ pub fn abonnement_gewijzigd(
         factuur.insert("geenFactuur".into(), json!(stop));
         changed = true;
     }
+    let old_email = now
+        .get("emailSjabloonId")
+        .and_then(Value::as_u64)
+        .filter(|id| *id > 0);
+    let mut email = old_email;
+    if let Some(new) = args.email_sjabloon_id.map(|id| (id > 0).then_some(id))
+        && new != old_email
+    {
+        let wordt = match new {
+            Some(id) => sjabloon_label(id, email_naam),
+            None => "geen".to_owned(),
+        };
+        lines.push(line("E-mailsjabloon wordt", wordt));
+        factuur.insert(
+            "emailSjabloonId".into(),
+            new.map_or(Value::Null, |id| json!(id)),
+        );
+        email = new;
+        changed = true;
+    }
+    let old_automatisch = now
+        .get("autoVerwerk")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if let Some(automatisch) = args.automatisch.filter(|a| *a != old_automatisch) {
+        lines.push(line(
+            "Automatisch factureren, verwerken en versturen",
+            if automatisch { "aan" } else { "uit" },
+        ));
+        factuur.insert("autoVerwerk".into(), json!(automatisch));
+        if automatisch {
+            factuur.insert("autoVerwerkMethod".into(), json!(0));
+        }
+        changed = true;
+    }
+    if args.automatisch.unwrap_or(old_automatisch) && email.is_none() {
+        return Err(AUTOMATISCH_ZONDER_SJABLOON.into());
+    }
+    // The form sends the opmerking back with every save; left out, e-Boekhouden would lose it.
+    let old_opmerking = extra
+        .get("opmerking")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let mut opmerking = old_opmerking.clone();
+    if let Some(new) = args.opmerking.as_deref().map(str::trim)
+        && new != old_opmerking
+    {
+        lines.push(if new.is_empty() {
+            line("Opmerking", "wordt weggehaald")
+        } else {
+            line("Opmerking wordt", new)
+        });
+        opmerking = new.to_owned();
+        changed = true;
+    }
     let mut item_changes = json!({"insert": [], "update": [], "delete": []});
     let edit = RegelEdit {
         bedragen: args.bedragen,
@@ -3192,6 +3309,7 @@ pub fn abonnement_gewijzigd(
         return Err("Er is niets gewijzigd: geef aan wat er anders moet".into());
     }
     let mut extra_out = Map::new();
+    extra_out.insert("opmerking".into(), json!(opmerking));
     extra_out.insert("startDatum".into(), date_object(start));
     extra_out.insert("expiratieDatum".into(), date_object(prolongatie));
     extra_out.insert("per".into(), json!(per));
@@ -4615,9 +4733,12 @@ mod tests {
             regels: vec![factuurregel()],
             kenmerk: None,
             niet_factureren: None,
+            email_sjabloon_id: None,
+            automatisch: None,
+            opmerking: None,
             account: None,
         };
-        let built = abonnement_nieuw(&args, 878203, (2026, 11, 11), &books()).unwrap();
+        let built = abonnement_nieuw(&args, 878203, None, (2026, 11, 11), &books()).unwrap();
         assert_eq!(
             built.body["factuur"],
             json!({"relatieId": 46484769, "nummer": "Onderhoud", "sjabloonId": 878203, "versturenViaPeppol": false, "inEx": "EX", "type": "E",
@@ -4631,7 +4752,7 @@ mod tests {
         let mut early = args;
         early.start = Some("2026-12-01".into());
         early.prolongatie = Some("2026-11-01".into());
-        assert!(abonnement_nieuw(&early, 878203, (2026, 11, 11), &books()).is_err());
+        assert!(abonnement_nieuw(&early, 878203, None, (2026, 11, 11), &books()).is_err());
     }
 
     #[test]
@@ -4648,6 +4769,9 @@ mod tests {
             prolongatie: None,
             kenmerk: None,
             niet_factureren: None,
+            email_sjabloon_id: None,
+            automatisch: None,
+            opmerking: None,
             bedragen: None,
             regels: None,
             regels_toevoegen: None,
@@ -4655,7 +4779,7 @@ mod tests {
             regels_verwijderen: None,
             account: None,
         };
-        let body = abonnement_gewijzigd(&args, &now, &extra, &json!([]), &books())
+        let body = abonnement_gewijzigd(&args, &now, &extra, &json!([]), None, &books())
             .unwrap()
             .body;
         assert_eq!(body["factuur"]["id"], 73391447);
@@ -4664,10 +4788,138 @@ mod tests {
         assert_eq!(body["factuur"]["factOm2"], "Periode: [START] t/m [EIND]");
         assert_eq!(
             body["factuurExtra"],
-            json!({"startDatum": {"day": 11, "month": 11, "year": 2026}, "expiratieDatum": {"day": 11, "month": 12, "year": 2026}, "per": "K"})
+            json!({"opmerking": "", "startDatum": {"day": 11, "month": 11, "year": 2026}, "expiratieDatum": {"day": 11, "month": 12, "year": 2026}, "per": "K"})
         );
         args.prolongatie = Some("2026-10-01".into());
-        assert!(abonnement_gewijzigd(&args, &now, &extra, &json!([]), &books()).is_err());
+        assert!(abonnement_gewijzigd(&args, &now, &extra, &json!([]), None, &books()).is_err());
+    }
+
+    #[test]
+    fn a_new_subscription_gets_its_mail_template_automatic_invoicing_and_note() {
+        let mut args = AbonnementToevoegenArgs {
+            relatie_id: 75062335,
+            naam: "Verbleif Ultimate: Duinrell (O-59)".into(),
+            per: Per::Jaar,
+            termijn: 14,
+            start: Some("2026-11-18".into()),
+            prolongatie: None,
+            bedragen: None,
+            regels: vec![factuurregel()],
+            kenmerk: Some("O-59".into()),
+            niet_factureren: None,
+            email_sjabloon_id: Some(1028438),
+            automatisch: Some(true),
+            opmerking: Some(" Conform getekende offerte O-59. ".into()),
+            account: None,
+        };
+        let built = abonnement_nieuw(
+            &args,
+            1301520,
+            Some("Verbleif-Factuur-2024"),
+            (2026, 12, 3),
+            &books(),
+        )
+        .unwrap();
+        // As e-Boekhouden's form sends them (PUT abonnement/model, recorded 3 Dec 2026).
+        let factuur = &built.body["factuur"];
+        assert_eq!(factuur["emailSjabloonId"], 1028438);
+        assert_eq!(factuur["autoVerwerk"], true);
+        assert_eq!(factuur["autoVerwerkMethod"], 0);
+        assert_eq!(
+            built.body["factuurExtra"]["opmerking"],
+            "Conform getekende offerte O-59."
+        );
+        let shown: Vec<String> = built
+            .lines
+            .iter()
+            .map(|l| format!("{}: {}", l.label, l.value))
+            .collect();
+        assert!(
+            shown.contains(&"E-mailsjabloon: Verbleif-Factuur-2024 (1028438)".to_owned()),
+            "{shown:?}"
+        );
+        assert!(
+            shown.contains(&"Automatisch factureren, verwerken en versturen: aan".to_owned()),
+            "{shown:?}"
+        );
+
+        args.email_sjabloon_id = None;
+        let refused = abonnement_nieuw(&args, 1301520, None, (2026, 12, 3), &books()).unwrap_err();
+        assert!(refused.contains("e-mailsjabloon"), "{refused}");
+    }
+
+    #[test]
+    fn a_subscription_edit_keeps_its_note() {
+        let (now, mut extra, items) = abonnement_now();
+        extra["opmerking"] = json!("Conform getekende offerte O-17.");
+        let mut args = abonnement_edit();
+        args.termijn = Some(14);
+        let built = abonnement_gewijzigd(&args, &now, &extra, &items, None, &books()).unwrap();
+        assert_eq!(
+            built.body["factuurExtra"]["opmerking"],
+            "Conform getekende offerte O-17."
+        );
+
+        args.opmerking = Some(String::new());
+        let built = abonnement_gewijzigd(&args, &now, &extra, &items, None, &books()).unwrap();
+        assert_eq!(built.body["factuurExtra"]["opmerking"], "");
+    }
+
+    #[test]
+    fn a_subscription_edit_sets_mail_template_and_automatic_invoicing() {
+        let (mut now, extra, items) = abonnement_now();
+        now["emailSjabloonId"] = Value::Null;
+        now["autoVerwerk"] = json!(false);
+        now["autoVerwerkMethod"] = Value::Null;
+        let mut args = abonnement_edit();
+        args.automatisch = Some(true);
+        let refused =
+            abonnement_gewijzigd(&args, &now, &extra, &items, None, &books()).unwrap_err();
+        assert!(refused.contains("e-mailsjabloon"), "{refused}");
+
+        args.email_sjabloon_id = Some(1028438);
+        args.opmerking = Some("Jaarabonnement".into());
+        let built = abonnement_gewijzigd(
+            &args,
+            &now,
+            &extra,
+            &items,
+            Some("Verbleif-Factuur-2024"),
+            &books(),
+        )
+        .unwrap();
+        let factuur = &built.body["factuur"];
+        assert_eq!(factuur["emailSjabloonId"], 1028438);
+        assert_eq!(factuur["autoVerwerk"], true);
+        assert_eq!(factuur["autoVerwerkMethod"], 0);
+        assert_eq!(
+            built.body["factuurItems"],
+            json!({"insert": [], "update": [], "delete": []})
+        );
+        assert_eq!(built.body["factuurExtra"]["opmerking"], "Jaarabonnement");
+        let shown: Vec<String> = built
+            .lines
+            .iter()
+            .map(|l| format!("{}: {}", l.label, l.value))
+            .collect();
+        assert!(
+            shown.contains(&"E-mailsjabloon wordt: Verbleif-Factuur-2024 (1028438)".to_owned()),
+            "{shown:?}"
+        );
+        assert!(
+            shown.contains(&"Opmerking wordt: Jaarabonnement".to_owned()),
+            "{shown:?}"
+        );
+
+        // A template cannot go while automatic invoicing stays on; switching both off is fine.
+        let (now, extra, items) = abonnement_now();
+        let mut args = abonnement_edit();
+        args.email_sjabloon_id = Some(0);
+        assert!(abonnement_gewijzigd(&args, &now, &extra, &items, None, &books()).is_err());
+        args.automatisch = Some(false);
+        let built = abonnement_gewijzigd(&args, &now, &extra, &items, None, &books()).unwrap();
+        assert_eq!(built.body["factuur"]["emailSjabloonId"], Value::Null);
+        assert_eq!(built.body["factuur"]["autoVerwerk"], false);
     }
 
     /// The subscription of the report that led to this: lines with an artikel and eenheid, one with aantal 0.
@@ -4702,6 +4954,9 @@ mod tests {
             prolongatie: None,
             kenmerk: None,
             niet_factureren: None,
+            email_sjabloon_id: None,
+            automatisch: None,
+            opmerking: None,
             bedragen: None,
             regels: None,
             regels_toevoegen: None,
@@ -4725,7 +4980,7 @@ mod tests {
             artikel_id: Some(17855291),
             eenheid_id: Some(2552113),
         }]);
-        let built = abonnement_gewijzigd(&args, &now, &extra, &items, &books()).unwrap();
+        let built = abonnement_gewijzigd(&args, &now, &extra, &items, None, &books()).unwrap();
         let changes = &built.body["factuurItems"];
         assert_eq!(changes["update"], json!([]));
         assert_eq!(changes["delete"], json!([]));
@@ -4784,7 +5039,7 @@ mod tests {
             },
         ]);
         args.regels_verwijderen = Some(vec![13]);
-        let built = abonnement_gewijzigd(&args, &now, &extra, &items, &books()).unwrap();
+        let built = abonnement_gewijzigd(&args, &now, &extra, &items, None, &books()).unwrap();
         let changes = &built.body["factuurItems"];
         assert_eq!(changes["insert"], json!([]));
         assert_eq!(changes["delete"], json!([13]));
@@ -4802,7 +5057,7 @@ mod tests {
         let refused = |edit: &dyn Fn(&mut AbonnementWijzigenArgs)| {
             let mut args = abonnement_edit();
             edit(&mut args);
-            abonnement_gewijzigd(&args, &now, &extra, &items, &books()).unwrap_err()
+            abonnement_gewijzigd(&args, &now, &extra, &items, None, &books()).unwrap_err()
         };
         assert!(
             refused(&|a| a.regels_verwijderen = Some(vec![99])).contains("geen regel met id 99")
@@ -4842,7 +5097,7 @@ mod tests {
         zero.aantal = Some(0.0);
         let mut args = abonnement_edit();
         args.regels = Some(vec![zero.clone()]);
-        let built = abonnement_gewijzigd(&args, &now, &extra, &items, &books()).unwrap();
+        let built = abonnement_gewijzigd(&args, &now, &extra, &items, None, &books()).unwrap();
         assert_eq!(built.body["factuurItems"]["insert"][0]["aantal"], 0.0);
         assert_eq!(built.body["factuurItems"]["delete"], json!([11, 12, 13]));
 
