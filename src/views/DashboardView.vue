@@ -322,6 +322,14 @@ function bar(part: number, of: number): string {
 .ep:not(.head):hover { background: var(--hover); }
 .ep.head { min-height: 22px; font-size: 11px; font-weight: 600; color: var(--label); }
 .ep.bad { background: var(--danger-soft); }
+/* Inset hairlines between the rows, as a grouped list in System Settings has them. They sit in the middle of the
+   card's 10 px gap and step aside while a row next to them is hovered or marked. */
+.ep:not(.head) { position: relative; }
+.ep:not(.head) + .ep::before {
+  content: ''; position: absolute; left: 6px; right: 6px; top: -5.25px; height: 0.5px; background: var(--line-soft);
+  pointer-events: none; transition: opacity 150ms ease;
+}
+.ep:not(.head):hover::before, .ep:not(.head):hover + .ep::before, .ep.bad::before, .ep.bad + .ep::before { opacity: 0; }
 .path { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 12px; }
 .right { text-align: right; }
 .p95 { display: flex; align-items: center; gap: 6px; }
@@ -334,7 +342,7 @@ function bar(part: number, of: number): string {
 .muted { color: var(--muted); }
 .small { font-size: 11px; }
 .status-bar { display: flex; gap: 2px; height: 10px; border-radius: 5px; overflow: hidden; }
-.status-bar .ok { background: #28a745; }
+.status-bar .ok { background: var(--success-solid); }
 .status-bar .warn { background: var(--chart-limit); }
 .status-bar .bad { background: var(--chart-err); }
 .status-bar .off { background: var(--off); }

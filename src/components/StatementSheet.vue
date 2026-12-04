@@ -386,7 +386,8 @@ h2 { margin: 0; font-size: 15px; font-weight: 700; }
 .toggle-text, .rule-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; font-size: 12px; }
 .toggle-text strong, .rule-text strong { font-weight: 500; overflow-wrap: anywhere; }
 .toggle-text small, .rule-text small { font-size: 11px; color: var(--muted); }
-.switch { position: relative; width: 30px; height: 18px; flex: none; padding: 0; border: 0; border-radius: 999px; background: var(--subtle); box-shadow: inset 0 0 0 0.5px var(--line); transition: background-color 200ms var(--ease), opacity 150ms ease; }
+/* Off, the switch is a groove like a track: one grey step below the card it lies on, without an edge. */
+.switch { position: relative; width: 30px; height: 18px; flex: none; padding: 0; border: 0; border-radius: 999px; background: var(--track); transition: background-color 200ms var(--ease), opacity 150ms ease; }
 .switch span { position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25); transition: transform 200ms var(--ease); }
 .switch[aria-checked='true'] { background: var(--success-solid); }
 .switch[aria-checked='true'] span { transform: translateX(12px); }
@@ -421,13 +422,13 @@ h2 { margin: 0; font-size: 15px; font-weight: 700; }
 
 .main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .bar { flex: none; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 10px 14px; }
-.tabs { display: inline-flex; gap: 2px; padding: 2px; border-radius: 999px; background: var(--subtle); }
+.tabs { display: inline-flex; gap: 2px; padding: 2px; border-radius: 999px; background: var(--seg-track); }
 .tab { height: 24px; padding: 0 11px; border: 0; border-radius: 999px; background: transparent; font-size: 12px; display: inline-flex; gap: 5px; align-items: center; transition: background-color 180ms var(--ease), box-shadow 180ms var(--ease); }
 .tab:hover { background: var(--hover); }
 .tab.on { background: var(--seg-on); box-shadow: var(--seg-on-shadow); font-weight: 500; }
 .tab:focus-visible { outline: none; box-shadow: 0 0 0 3px rgba(10, 132, 255, 0.42); }
 .count { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
-.search { margin-left: auto; box-sizing: border-box; width: 220px; height: 24px; padding: 0 10px; border: 0; border-radius: 8px; background: var(--field-bg); box-shadow: inset 0 0 0 0.5px var(--field); font-size: 12px; outline: none; transition: box-shadow 150ms ease; }
+.search { margin-left: auto; box-sizing: border-box; width: 220px; height: 24px; padding: 0 10px; border: 0; border-radius: 8px; background: var(--search-bg); font-size: 12px; outline: none; transition: box-shadow 150ms ease; }
 .search:focus { box-shadow: inset 0 0 0 1px var(--accent), 0 0 0 3.5px rgba(10, 132, 255, 0.42); }
 .note { margin: 0; padding: 9px 11px; border-radius: 10px; font-size: 12px; line-height: 16px; }
 .note.bad { background: var(--danger-soft); color: var(--danger); }

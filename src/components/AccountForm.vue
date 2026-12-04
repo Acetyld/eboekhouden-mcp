@@ -279,21 +279,23 @@ async function save() {
 .tiles { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
 .tile {
   display: flex; flex-direction: column; gap: 3px; align-items: flex-start; padding: 10px 11px; border: 0; border-radius: 11px; text-align: left;
-  background: var(--group); box-shadow: inset 0 0 0 0.5px var(--line); transition: box-shadow 150ms ease, background-color 150ms ease;
+  background: var(--group); transition: box-shadow 150ms ease, background-color 150ms ease;
 }
-.tile:hover { background: var(--hover); }
+/* The tile's own fill is the card grey, so its hover is the next grey step rather than --hover on top. */
+.tile:hover { background: var(--group-hover); }
 .tile.on, .tile.on:hover { background: var(--info-soft); box-shadow: inset 0 0 0 1.5px var(--accent); }
 .tile strong { font-size: 12.5px; font-weight: 600; }
 .tile small { font-size: 11px; line-height: 15px; color: var(--muted); }
-.rights { display: flex; flex-direction: column; border-radius: 11px; background: var(--sunken); box-shadow: inset 0 0 0 0.5px var(--field); }
+/* A grouped list: a grey card without an edge, its rows divided by hairlines inset to the text. */
+.rights { display: flex; flex-direction: column; border-radius: 11px; background: var(--group); }
 .right { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 9px 10px 9px 12px; }
-.right + .right { box-shadow: inset 0 0.5px 0 var(--field); }
+.right + .right { background: linear-gradient(var(--line-soft), var(--line-soft)) 12px 0 / calc(100% - 22px) 0.5px no-repeat; }
 .right-text { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
 .right-name { font-size: 12.5px; font-weight: 500; transition: color 180ms var(--ease); }
 .right.off .right-name { color: var(--label); }
 .fields-inner { display: flex; flex-direction: column; gap: 14px; }
 .fields.accordion-leave-active, .fields.accordion-leave-active > * { transition-duration: 120ms; }
-.op-card { display: flex; align-items: center; gap: 10px; padding: 9px 10px; border-radius: 11px; background: var(--sunken); box-shadow: inset 0 0 0 0.5px var(--line); }
+.op-card { display: flex; align-items: center; gap: 10px; padding: 9px 10px; border-radius: 11px; background: var(--group); }
 .op-icon { width: 30px; height: 30px; flex: none; border-radius: 9px; background: var(--info-soft); color: var(--info); display: flex; align-items: center; justify-content: center; }
 .op-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
 .op-title, .op-sub { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

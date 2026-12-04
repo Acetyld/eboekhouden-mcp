@@ -176,14 +176,14 @@ pub fn setup(app: &tauri::App) {
     }
 }
 
-/// The window's background behind the page, light and dark, as sRGB parts from 0 to 1: #f0f0f4 and #161618, the
+/// The window's background behind the page, light and dark, as sRGB parts from 0 to 1: #ffffff and #1e1e1e, the
 /// same values as `--window-solid` in tokens.css.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn window_colour(dark: bool) -> (f64, f64, f64) {
     if dark {
-        (22.0 / 255.0, 22.0 / 255.0, 24.0 / 255.0)
+        (30.0 / 255.0, 30.0 / 255.0, 30.0 / 255.0)
     } else {
-        (240.0 / 255.0, 240.0 / 255.0, 244.0 / 255.0)
+        (1.0, 1.0, 1.0)
     }
 }
 
@@ -344,10 +344,10 @@ mod platform {
             return;
         };
         let (red, green, blue) = super::window_colour(dark);
-        // One soft colour under the whole window, in place of the grey window colour or the white of a text view:
-        // on macOS 26 the sidebar's glass floats over the content, so the strip around the card and the page beside
-        // it are one background with no edge between them, and the white cards stand out on it. The page paints no
-        // background of its own (AppShell.vue).
+        // One colour under the whole window, white or near black as System Settings has it, in place of the grey
+        // window colour: on macOS 26 the sidebar's glass floats over the content, so the strip around the card and
+        // the page beside it are one background with no edge between them, and the grey cards of the pages stand
+        // out on it. The page paints no background of its own (AppShell.vue).
         // SAFETY: main thread (checked above). +colorWithSRGBRed:green:blue:alpha: takes four CGFloats (f64 here)
         // and returns an NSColor. -setBackgroundColor: is NSWindow's setter and takes an NSColor (nil allowed).
         unsafe {
