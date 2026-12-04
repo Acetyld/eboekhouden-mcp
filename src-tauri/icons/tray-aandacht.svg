@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 18 18">
+<!-- Menu bar template image, state aandacht. 18 grid: halves only, whole pixels at @2x. -->
+<path d="M5 1.5 H13 A4 4 0 0 1 17 5.5 V9.5 A4 4 0 0 1 13 13.5 H8.5 L3.5 17 L4.5 13.2 A4 4 0 0 1 1 9.5 V5.5 A4 4 0 0 1 5 1.5 Z M5 3 H13 A2.5 2.5 0 0 1 15.5 5.5 V9.5 A2.5 2.5 0 0 1 13 12 H5 A2.5 2.5 0 0 1 2.5 9.5 V5.5 A2.5 2.5 0 0 1 5 3 Z" fill="#000000" fill-rule="evenodd"/>
+<path d="M8.25 4 H9.75 V8.5 H8.25 Z M9 9.6 A1 1 0 1 0 9 11.6 A1 1 0 1 0 9 9.6 Z" fill="#000000"/>
+</svg>

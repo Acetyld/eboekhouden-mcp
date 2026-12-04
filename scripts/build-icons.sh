@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Renders every app icon file from src-tauri/icons/app.svg and app-small.svg.
+# Renders every app icon file from src-tauri/icons/app.svg and app-small.svg, and the menu-bar images
+# from tray.svg and tray-*.svg.
 # Needs rsvg-convert (brew install librsvg), iconutil (macOS) and the Tauri CLI from node_modules.
 # Tauri draws the Windows and Store files from one source; the macOS icon.icns and the 16 and 32 px
 # PNGs are built here so those sizes get the simplified drawing instead of a blurry scaled-down one.
@@ -35,3 +36,8 @@ iconutil -c icns -o icon.icns "$set"
 
 # The in-app logo (shown at up to 56 pt).
 render app.svg 128 ../../public/app-icon.png
+
+# The menu-bar images (macOS template images, 18 pt at @2x): the rest state and one per state (src-tauri/src/tray.rs).
+for f in tray.svg tray-*.svg; do
+  render "$f" 36 "${f%.svg}@2x.png"
+done
