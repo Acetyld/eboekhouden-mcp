@@ -3,7 +3,7 @@
 // the user picks when.
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
-import { reactive } from 'vue'
+import { reactive, watch } from 'vue'
 import { inApp } from './server'
 
 export type Channel = 'sparkle' | 'tauri' | 'none'
@@ -33,6 +33,11 @@ const SIX_HOURS = 6 * 60 * 60 * 1000
 export async function startUpdates(): Promise<void> {
   if (started || !inApp()) return
   started = true
+  // The menu-bar icon shows that an update waits (tray.rs); only this page knows.
+  watch(
+    () => updates.restartAsked || updates.available !== null,
+    (waiting) => void invoke('tray_update_waiting', { waiting }).catch(() => {}),
+  )
   updates.channel = await invoke<Channel>('update_channel')
   if (updates.channel === 'sparkle') {
     await listen('update-relaunch-requested', () => void relaunchAsked())
