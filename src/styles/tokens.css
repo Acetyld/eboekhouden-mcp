@@ -8,12 +8,14 @@
 
   --text: #1d1d1f;
   --label: #3c3c43;
-  --muted: #6e6e73;
+  /* Dark enough to stay readable (AA) on the soft grey window as well as on a white card. */
+  --muted: #606066;
   --off: #aeaeb2;
   --accent: #0a64d6;
   --accent-hover: #0857bd;
   --content: rgba(246, 246, 248, 0.72);
-  --group: rgba(255, 255, 255, 0.72);
+  /* Cards are opaque and lie on the soft grey window, so they stand out by their own colour, edge and shadow. */
+  --group: #ffffff;
   --sunken: rgba(0, 0, 0, 0.035);
   --subtle: rgba(0, 0, 0, 0.05);
   --hover: rgba(0, 0, 0, 0.045);
@@ -24,7 +26,15 @@
   --field-bg: rgba(255, 255, 255, 0.92);
   --glass-bar: rgba(255, 255, 255, 0.62);
   --glass-bar-edge: inset 0 0.5px 0 rgba(255, 255, 255, 0.9), 0 0 0 0.5px rgba(0, 0, 0, 0.1), 0 2px 8px rgba(0, 0, 0, 0.06);
-  --group-edge: 0 0 0 0.5px rgba(0, 0, 0, 0.08), 0 1px 2px rgba(0, 0, 0, 0.04);
+  --group-edge: 0 0 0 0.5px rgba(0, 0, 0, 0.11), 0 1px 2px rgba(0, 0, 0, 0.05), 0 4px 14px rgba(0, 0, 0, 0.045);
+  /* The groove behind a bar and behind a segmented control, and the lines and colours of a chart. */
+  --track: rgba(118, 118, 128, 0.18);
+  --seg-track: rgba(118, 118, 128, 0.16);
+  --chart-grid: rgba(0, 0, 0, 0.1);
+  --chart-eb: #0a6fe6;
+  --chart-mcp: #9a45d6;
+  --chart-err: #d93025;
+  --chart-limit: #d97706;
   --success: #1e7d32;
   --success-solid: #28a745;
   --success-soft: rgba(52, 199, 89, 0.15);
@@ -48,7 +58,7 @@
     --accent: #1f6fe0;
     --accent-hover: #2a7bec;
     --content: rgba(30, 30, 33, 0.62);
-    --group: rgba(255, 255, 255, 0.055);
+    --group: #232326;
     --sunken: rgba(255, 255, 255, 0.045);
     --subtle: rgba(255, 255, 255, 0.08);
     --hover: rgba(255, 255, 255, 0.06);
@@ -59,7 +69,14 @@
     --field-bg: rgba(255, 255, 255, 0.07);
     --glass-bar: rgba(255, 255, 255, 0.1);
     --glass-bar-edge: inset 0 0.5px 0 rgba(255, 255, 255, 0.18), 0 0 0 0.5px rgba(255, 255, 255, 0.1), 0 2px 8px rgba(0, 0, 0, 0.3);
-    --group-edge: 0 0 0 0.5px rgba(255, 255, 255, 0.08);
+    --group-edge: 0 0 0 0.5px rgba(255, 255, 255, 0.1), 0 1px 3px rgba(0, 0, 0, 0.4);
+    --track: rgba(255, 255, 255, 0.13);
+    --seg-track: rgba(118, 118, 128, 0.3);
+    --chart-grid: rgba(255, 255, 255, 0.1);
+    --chart-eb: #3b93ff;
+    --chart-mcp: #c77af5;
+    --chart-err: #ff5a4f;
+    --chart-limit: #ff9f0a;
     --success: #32d74b;
     --success-solid: #30d158;
     --success-soft: rgba(48, 209, 88, 0.16);
@@ -84,37 +101,43 @@
 /* The window and its floating sidebar, as on the boards (common.py: gWin, gSide, gSideEdge).
    The window's own vibrancy is underneath, so both stay translucent. */
 :root {
-  --glass-window: rgba(246, 246, 248, 0.86);
-  --glass-side: rgba(255, 255, 255, 0.46);
-  --glass-side-edge: inset 0 0.5px 0 rgba(255, 255, 255, 0.9), 0 0 0 0.5px rgba(0, 0, 0, 0.08), 0 6px 20px rgba(0, 0, 0, 0.06);
+  /* --window-solid is the window's own background where macOS draws the sidebar's glass (glass.rs paints the same
+     value); --glass-side-float is the part of the sidebar's edge that lies outside the card, for that case. */
+  --window-solid: #f0f0f4;
+  --glass-window: rgba(240, 240, 244, 0.86);
+  --glass-side: rgba(255, 255, 255, 0.78);
+  --glass-side-float: 0 0 0 0.5px rgba(0, 0, 0, 0.12), 0 1px 3px rgba(0, 0, 0, 0.06), 0 10px 30px rgba(0, 0, 0, 0.09);
+  --glass-side-edge: inset 0 0.5px 0 #ffffff, var(--glass-side-float);
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --glass-window: rgba(30, 30, 33, 0.84);
-    --glass-side: rgba(255, 255, 255, 0.07);
-    --glass-side-edge: inset 0 0.5px 0 rgba(255, 255, 255, 0.16), 0 0 0 0.5px rgba(255, 255, 255, 0.08), 0 6px 20px rgba(0, 0, 0, 0.3);
+    --window-solid: #161618;
+    --glass-window: rgba(22, 22, 24, 0.84);
+    --glass-side: rgba(255, 255, 255, 0.08);
+    --glass-side-float: 0 0 0 0.5px rgba(255, 255, 255, 0.12), 0 1px 3px rgba(0, 0, 0, 0.4), 0 10px 30px rgba(0, 0, 0, 0.5);
+    --glass-side-edge: inset 0 0.5px 0 rgba(255, 255, 255, 0.2), var(--glass-side-float);
   }
 }
 @media (prefers-reduced-transparency: reduce) {
-  :root { --glass-window: #f5f5f7; --glass-side: #ececf0; }
+  :root { --glass-window: var(--window-solid); --glass-side: #ffffff; }
 }
 @media (prefers-reduced-transparency: reduce) and (prefers-color-scheme: dark) {
-  :root { --glass-window: #1e1e21; --glass-side: #2a2a2e; }
+  :root { --glass-window: var(--window-solid); --glass-side: #2a2a2e; }
 }
 
 :root {
   --glass-pop: rgba(246, 246, 248, 0.72);
   --sheet-solid: rgba(246, 246, 248, 0.97);
   --seg-on: #ffffff;
-  --seg-on-shadow: 0 1px 3px rgba(0, 0, 0, 0.14), 0 0 0 0.5px rgba(0, 0, 0, 0.06);
+  --seg-on-shadow: 0 1px 3px rgba(0, 0, 0, 0.16), 0 0 0 0.5px rgba(0, 0, 0, 0.1);
   --pop-shadow: 0 14px 44px rgba(0, 0, 0, 0.18), 0 0 0 0.5px rgba(0, 0, 0, 0.12), inset 0 0.5px 0 rgba(255, 255, 255, 0.85);
 }
 @media (prefers-color-scheme: dark) {
   :root {
     --glass-pop: rgba(40, 40, 44, 0.72);
     --sheet-solid: rgba(38, 38, 42, 0.97);
-    --seg-on: rgba(255, 255, 255, 0.2);
-    --seg-on-shadow: 0 1px 3px rgba(0, 0, 0, 0.3), inset 0 0.5px 0 rgba(255, 255, 255, 0.2);
+    --seg-on: #5b5b60;
+    --seg-on-shadow: 0 1px 3px rgba(0, 0, 0, 0.4), inset 0 0.5px 0 rgba(255, 255, 255, 0.22);
     --pop-shadow: 0 14px 44px rgba(0, 0, 0, 0.55), 0 0 0 0.5px rgba(255, 255, 255, 0.14), inset 0 0.5px 0 rgba(255, 255, 255, 0.2);
   }
 }

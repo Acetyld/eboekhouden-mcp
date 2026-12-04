@@ -268,7 +268,7 @@ async function save() {
 }
 .field:focus { box-shadow: inset 0 0 0 1px var(--accent), 0 0 0 3.5px rgba(10, 132, 255, 0.42); }
 .hint { font-size: 11px; line-height: 15px; color: var(--muted); }
-.seg { align-self: flex-start; display: inline-flex; padding: 2px; border-radius: 999px; background: var(--subtle); }
+.seg { align-self: flex-start; display: inline-flex; padding: 2px; border-radius: 999px; background: var(--seg-track); }
 .seg button { height: 24px; padding: 0 12px; border: 0; border-radius: 999px; background: transparent; font-size: 12px; white-space: nowrap; transition: background-color 180ms var(--ease), box-shadow 180ms var(--ease); }
 .seg button:hover { background: var(--hover); }
 .seg button.on { background: var(--seg-on); box-shadow: var(--seg-on-shadow); font-weight: 500; }

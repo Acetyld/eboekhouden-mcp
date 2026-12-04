@@ -179,7 +179,7 @@ const appearances: { value: Appearance; label: string }[] = [
 .row + .row, .row + .hint { border-top: 0.5px solid var(--line-soft); }
 .text { flex: 1; display: flex; flex-direction: column; gap: 2px; }
 .text small { font-size: 11px; color: var(--muted); }
-.seg { display: inline-flex; padding: 2px; border-radius: 999px; background: var(--subtle); }
+.seg { display: inline-flex; padding: 2px; border-radius: 999px; background: var(--seg-track); }
 .seg button { height: 24px; padding: 0 12px; border: 0; border-radius: 999px; background: transparent; font-size: 12px; transition: background-color 180ms var(--ease), box-shadow 180ms var(--ease); }
 .seg button:hover { background: var(--hover); }
 .seg button.on { background: var(--seg-on); box-shadow: var(--seg-on-shadow); font-weight: 500; }

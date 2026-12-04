@@ -465,10 +465,11 @@ onBeforeUnmount(() => {
   font-variant-numeric: tabular-nums; flex: none;
 }
 /* macOS 26 with native glass (lib/glass.ts): macOS draws the card's glass under the page, so the card itself is clear.
-   The page paints no background at all: the window's own is the content's colour (glass.rs), so the card floats over
-   the content and no edge shows between the strip around the card and the page beside it. */
+   The page paints no background at all: the window's own is one soft colour (glass.rs, --window-solid), so the card
+   floats over it and no edge shows between the strip around the card and the page beside it. */
 .shell.native-glass { background: transparent; }
-.shell.native-glass .sidebar { background: none; box-shadow: none; -webkit-backdrop-filter: none; backdrop-filter: none; }
+/* The card keeps the part of its edge that lies outside it, so it lifts off the soft grey around it. */
+.shell.native-glass .sidebar { background: none; box-shadow: var(--glass-side-float); -webkit-backdrop-filter: none; backdrop-filter: none; }
 @media (prefers-reduced-motion: reduce) {
   .sidebar, .shell.toggling .sidebar, .toolbar { transition: none; }
 }
