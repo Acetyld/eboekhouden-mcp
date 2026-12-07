@@ -6,12 +6,15 @@
 //!   so does a 1Password that gives no answer within 2 minutes.
 //! - System store: the password from the Keychain or Credential Manager, after
 //!   Touch ID or Windows Hello confirms it is the user.
+//! - `eb-mcp-server`: neither exists on a server, so every account's username and password come from the
+//!   server's environment (`use_environment`), whatever store the account names.
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -49,6 +52,15 @@ pub fn delete_password(id: Uuid) -> Result<(), String> {
     SystemStore.delete(&password_key(id))
 }
 
+/// The usernames and passwords `eb-mcp-server` was started with, per account. Set once, before the first
+/// sign-in; from then on no account reads 1Password or the system store.
+static FROM_ENVIRONMENT: OnceLock<HashMap<Uuid, (String, String)>> = OnceLock::new();
+
+/// Makes every sign-in read its credentials from `accounts` (account id to username and password).
+pub fn use_environment(accounts: HashMap<Uuid, (String, String)>) {
+    let _ = FROM_ENVIRONMENT.set(accounts);
+}
+
 /// Reads the account's username and password, and says how many accounts 1Password answered for in the
 /// same start of `op` (1 for the system store). Setting `cancel` stops a 1Password read: this account's part
 /// ends with an error, and `op` is killed once nobody waits for it; the caller tells a stop from a failure by
@@ -58,6 +70,23 @@ pub async fn read(
     cancel: &Arc<AtomicBool>,
     op: &OpReader,
 ) -> Result<(Credentials, usize), CredError> {
+    if let Some(given) = FROM_ENVIRONMENT.get() {
+        return match given.get(&account.id) {
+            Some((username, password)) => Ok((
+                Credentials {
+                    username: username.clone(),
+                    password: password.clone(),
+                },
+                1,
+            )),
+            None => Err(CredError(format!(
+                "De server heeft geen inloggegevens voor {}: zet {} en {} in zijn omgeving",
+                account.label,
+                env_name(account.id, "USERNAME"),
+                env_name(account.id, "PASSWORD"),
+            ))),
+        };
+    }
     match account.store {
         Store::OnePassword => {
             let reference = account
@@ -86,6 +115,15 @@ pub async fn read(
             ))
         }
     }
+}
+
+/// The environment variable that holds `part` (USERNAME or PASSWORD) of an account for `eb-mcp-server`:
+/// `EB_MCP_ACCOUNT_<id without dashes, upper case>_<part>`.
+pub fn env_name(id: Uuid, part: &str) -> String {
+    format!(
+        "EB_MCP_ACCOUNT_{}_{part}",
+        id.simple().to_string().to_uppercase()
+    )
 }
 
 /// One sign-in's wish for its 1Password item.

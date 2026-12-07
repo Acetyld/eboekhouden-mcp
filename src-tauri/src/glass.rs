@@ -16,7 +16,7 @@
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, WebviewWindow};
 
-use crate::MAIN;
+use crate::app::MAIN;
 
 /// The environment variable that turns native glass off for one run (`0`, `false`, `off` or `no`).
 const ENV_SWITCH: &str = "EB_MCP_NATIVE_GLASS";

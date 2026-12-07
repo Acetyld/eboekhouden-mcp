@@ -16,7 +16,6 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::Value;
-use tauri::AppHandle;
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
@@ -302,20 +301,37 @@ impl Signins {
     }
 }
 
+/// What a sign-in tells the windows around it. The app shows each step and takes the focus back after a
+/// prompt (lib.rs, `app`); `eb-mcp-server` has no windows and only logs how a sign-in ended.
+pub trait SigninView: Send + Sync {
+    /// A step of a running sign-in, and its end.
+    fn step(&self, event: &SigninEvent);
+    /// 1Password's prompt or Touch ID was shown and is gone.
+    fn after_prompt(&self) {}
+    /// The sign-in ended; `step` had its last event already.
+    fn ended(&self) {}
+}
+
 /// Records a running sign-in's step and tells every window.
-fn emit(app: &AppHandle, signins: &Signins, account_id: Uuid, step: Step, message: Option<String>) {
+fn emit(
+    view: &dyn SigninView,
+    signins: &Signins,
+    account_id: Uuid,
+    step: Step,
+    message: Option<String>,
+) {
     let event = SigninEvent {
         account_id,
         step,
         message,
     };
     signins.note(event.clone());
-    crate::to_our_windows(app, "signin", event);
+    view.step(&event);
 }
 
 /// Runs one sign-in to the end, reporting each step. Never retries on its own.
 pub async fn sign_in(
-    app: AppHandle,
+    view: Arc<dyn SigninView>,
     state: Arc<AppState>,
     signins: Arc<Signins>,
     account_id: Uuid,
@@ -353,13 +369,13 @@ pub async fn sign_in(
     let slot = match signins.slots.try_acquire() {
         Ok(slot) => Some(Ok(slot)),
         Err(_) => {
-            emit(&app, &signins, account_id, Step::Queued, None);
+            emit(&*view, &signins, account_id, Step::Queued, None);
             signins.trace(account_id, "Wacht op zijn beurt: er lopen al aanmeldingen");
             unless_cancelled(&cancel, signins.slots.acquire()).await
         }
     };
     let (step, message) = match slot {
-        Some(Ok(_slot)) => run(&app, &state, &signins, account_id, &cancel, &mut called).await,
+        Some(Ok(_slot)) => run(&*view, &state, &signins, account_id, &cancel, &mut called).await,
         Some(Err(_)) => (Step::Failed, Some("Het inloggen is afgebroken".into())),
         None => (Step::Cancelled, None),
     };
@@ -392,14 +408,13 @@ pub async fn sign_in(
         message,
     };
     signins.finish(event.clone());
-    crate::to_our_windows(&app, "signin", event);
-    // The panel stayed open for this sign-in; if the user has moved on meanwhile, it closes now.
-    crate::hide_unfocused_panel(&app);
+    view.step(&event);
+    view.ended();
 }
 
 /// The sign-in's steps. Sets `called` before its first HTTP call to e-Boekhouden.
 async fn run(
-    app: &AppHandle,
+    view: &dyn SigninView,
     state: &Arc<AppState>,
     signins: &Signins,
     account_id: Uuid,
@@ -409,7 +424,7 @@ async fn run(
     let Some(account) = state.accounts.get(account_id) else {
         return (Step::Failed, Some("Dit account bestaat niet meer".into()));
     };
-    emit(app, signins, account_id, Step::Credentials, None);
+    emit(view, signins, account_id, Step::Credentials, None);
     signins.trace(
         account_id,
         format!("Gegevens lezen uit {:?}", account.store),
@@ -429,7 +444,7 @@ async fn run(
             }
         }
     });
-    crate::refocus_after_prompt(app);
+    view.after_prompt();
     let stopped = |page: crate::ebapi::LoginPage, end: (Step, Option<String>)| {
         for call in page.into_calls() {
             state.log_signin_call(&call, account_id, &account.label);
@@ -461,7 +476,7 @@ async fn run(
         return stopped(page, (Step::Cancelled, None));
     }
 
-    emit(app, signins, account_id, Step::Submit, None);
+    emit(view, signins, account_id, Step::Submit, None);
     signins.trace(account_id, "Inloggen bij e-Boekhouden (inlogformulier)");
     // A page that waited long for its credentials (a prompt left open) may have lost its session at
     // e-Boekhouden: then a fresh one is fetched.
@@ -518,7 +533,7 @@ async fn run(
 
     // The check e-Boekhouden's own app makes at startup: does the API accept this session? Its answer also
     // names the administration.
-    emit(app, signins, account_id, Step::Administration, None);
+    emit(view, signins, account_id, Step::Administration, None);
     let check = state.client.auth(&cookies).await;
     state.log_signin_call(&check, account_id, &account.label);
     let valid = crate::ebapi::valid_session(&check);

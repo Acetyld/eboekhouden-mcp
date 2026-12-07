@@ -97,6 +97,9 @@ pub struct AppState {
     /// How long a tool call waits for the user's approval, in seconds; 0 when it answers at once with status
     /// wacht (Instellingen, Wacht op akkoord in de aanroep). Set by lib.rs from the settings.
     approval_wait_secs: AtomicU64,
+    /// Akkoord in de chat (`eb-mcp-server`): there is no window to approve in, so the AI client approves a
+    /// waiting change with `akkoord_geven`, and only after the user said yes in the chat. Off in the app.
+    chat_approval: AtomicBool,
 }
 
 pub fn now_ms() -> u64 {
@@ -121,7 +124,18 @@ impl AppState {
             signins: Arc::default(),
             sign_in: OnceLock::new(),
             approval_wait_secs: AtomicU64::new(0),
+            chat_approval: AtomicBool::new(false),
         }
+    }
+
+    /// Whether a waiting change is approved through the chat (`akkoord_geven`) instead of in a window.
+    pub fn chat_approval(&self) -> bool {
+        self.chat_approval.load(Ordering::Relaxed)
+    }
+
+    /// Turns approval through the chat on; set once at the start, before the server takes calls.
+    pub fn set_chat_approval(&self, on: bool) {
+        self.chat_approval.store(on, Ordering::Relaxed);
     }
 
     /// How long a tool call waits for the user's approval; `None`: it does not wait.

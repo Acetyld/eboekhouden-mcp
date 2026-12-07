@@ -344,6 +344,10 @@ pub struct Record {
     /// The user answered it with Alles goedkeuren or Alles weigeren (`decide_all`), not on its own.
     #[serde(default)]
     pub bulk: bool,
+    /// Approved through the chat (`akkoord_geven`, `eb-mcp-server`): which AI client passed the user's yes on,
+    /// and the user's words as it quoted them. `None` for an answer given in EB MCP itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_in_chat: Option<String>,
 }
 
 /// A proposal with its technical data, as the history keeps it and `approval_get` shows it.
@@ -576,6 +580,7 @@ impl Approvals {
                 remark: None,
                 version: APP_VERSION.to_owned(),
                 bulk: false,
+                approved_in_chat: None,
             },
             args: kept(&technical.args),
             body: kept(&technical.body),
@@ -702,6 +707,31 @@ impl Approvals {
         };
         let mut inner = self.lock();
         self.close(&mut inner, id, answer, now, false)
+    }
+
+    /// Approves a waiting proposal for the user who said yes in the chat (`akkoord_geven`); `how` says which
+    /// client passed it on and the user's words, as the history shows them. `false` when it does not wait.
+    pub fn approve_in_chat(&self, id: u64, how: String, now: u64) -> bool {
+        let mut inner = self.lock();
+        if !inner.pending.contains_key(&id) {
+            return false;
+        }
+        let approved = self.close(&mut inner, id, Answer::Approved, now, false);
+        if approved && let Some(detail) = inner.record_mut(id) {
+            detail.record.approved_in_chat = Some(how);
+        }
+        drop(inner);
+        self.changed();
+        approved
+    }
+
+    /// Makes a proposal look `ms` older, for tests of what an old proposal may not do.
+    #[cfg(test)]
+    pub fn age_for_test(&self, id: u64, ms: u64) {
+        let mut inner = self.lock();
+        if let Some(detail) = inner.record_mut(id) {
+            detail.record.proposal.asked_at = detail.record.proposal.asked_at.saturating_sub(ms);
+        }
     }
 
     /// The same answer for exactly the proposals in `ids`, the ones the user saw. A proposal that came up
@@ -1446,6 +1476,7 @@ mod tests {
                 remark: None,
                 version: "0.4.0".into(),
                 bulk: true,
+                approved_in_chat: None,
             },
             args: Value::Null,
             body: Value::Null,
