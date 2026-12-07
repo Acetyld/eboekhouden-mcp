@@ -274,6 +274,7 @@ mod tests {
             "bijlage_downloaden",
             "get",
             "mutatie",
+            "mutaties_met_regels",
             "facturen",
             "factuur",
             "abonnementen",
@@ -366,7 +367,7 @@ mod tests {
         }
         assert_eq!(
             names.len(),
-            30 + writes.len() + part_reads.len() + part_writes.len()
+            31 + writes.len() + part_reads.len() + part_writes.len()
         );
         assert_eq!(crate::tools::tool_count(), names.len());
 

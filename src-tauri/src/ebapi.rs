@@ -1,7 +1,8 @@
 //! Calls to e-Boekhouden's internal API (`/v1/api/...`), GET only, with the
-//! session's cookies, a shared rate limit and back-off after errors.
+//! session's cookies, a rate limit per account and a shared back-off after errors.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -15,13 +16,17 @@ pub const API_BASE: &str = "https://secure20.e-boekhouden.nl/v1/api/";
 /// 60 starts a minute (Sherin's trial of 0.2.0, 2026-11-11: with the earlier 30 a tool that changes something was
 /// refused on its own reads; it reads a handful of things first). e-Boekhouden's own pages make more calls than
 /// this per page. Shown as the limit line on the Dashboard (LIMIT_PER_MINUTE in DashboardView.vue).
+/// Both count per account (`in_lane`): each administration is a user of its own at e-Boekhouden, so several AI
+/// workers in different administrations do not use up one another's minute (Sherin, 2026-12-07).
 const PER_MINUTE: usize = 60;
 const AT_ONCE: usize = 2;
 const BACKOFF_START: Duration = Duration::from_secs(2);
 const BACKOFF_MAX: Duration = Duration::from_secs(300);
 const TIMEOUT: Duration = Duration::from_secs(30);
-/// How long a call may wait for its turn under the rate limit before it gives up (Sherin, 2026-11-06).
-const QUEUE_WAIT: Duration = Duration::from_secs(10);
+/// How long a call that reads may wait for its turn under the rate limit before it gives up. Long enough for a
+/// few workers in one administration to take turns instead of failing (it was 10 s until 2026-12-07), and under
+/// the minute after which some AI clients give up on a tool call.
+const QUEUE_WAIT: Duration = Duration::from_secs(45);
 /// A change was approved by the user: it waits out a full window rather than fail on EB MCP's own limit.
 const CHANGE_WAIT: Duration = Duration::from_secs(75);
 
@@ -1364,7 +1369,7 @@ enum Busy {
 impl Busy {
     fn message(&self) -> String {
         match self {
-            Busy::RateLimit => "Te veel aanroepen tegelijk: EB MCP houdt e-Boekhouden rustig (60 per minuut). Probeer het over een minuut opnieuw.".into(),
+            Busy::RateLimit => "Te veel aanroepen tegelijk voor dit account: EB MCP houdt e-Boekhouden rustig (60 per minuut per account) en de aanroep heeft al op zijn beurt gewacht. Wacht een minuut en probeer het dan opnieuw; een aanroep die leest mag je herhalen.".into(),
             Busy::Paused(left) => format!(
                 "e-Boekhouden gaf net fouten, dus EB MCP wacht nog {} met nieuwe aanroepen. Probeer het daarna opnieuw.",
                 wait_text(*left)
@@ -1384,14 +1389,31 @@ fn wait_text(wait: Duration) -> String {
     }
 }
 
-/// 60 starts per minute, 2 at a time, and a growing pause after errors.
+tokio::task_local! {
+    /// The account whose calls the running task makes: its lane under the rate limit (`in_lane`).
+    static LANE: uuid::Uuid;
+}
+
+/// Runs `calls` in the lane of `account`: its calls to e-Boekhouden count against that account's own minute and its
+/// own places at a time. Calls made outside any lane (a sign-in, which has no account's session yet) share one lane.
+pub async fn in_lane<T>(account: uuid::Uuid, calls: impl Future<Output = T>) -> T {
+    LANE.scope(account, calls).await
+}
+
+/// 60 starts per minute and 2 at a time per account, and one growing pause after errors for all of them: an error
+/// says something about e-Boekhouden, not about one account.
 struct Limiter {
-    slots: Semaphore,
+    lanes: std::sync::Mutex<HashMap<uuid::Uuid, Arc<Lane>>>,
     state: Mutex<LimiterState>,
 }
 
+/// One account's share: its places at a time and when its calls of the last minute started.
+struct Lane {
+    slots: Arc<Semaphore>,
+    starts: Mutex<VecDeque<TokioInstant>>,
+}
+
 struct LimiterState {
-    starts: VecDeque<TokioInstant>,
     failures: u32,
     paused_until: Option<TokioInstant>,
 }
@@ -1399,18 +1421,35 @@ struct LimiterState {
 impl Limiter {
     fn new() -> Self {
         Self {
-            slots: Semaphore::new(AT_ONCE),
+            lanes: Default::default(),
             state: Mutex::new(LimiterState {
-                starts: VecDeque::new(),
                 failures: 0,
                 paused_until: None,
             }),
         }
     }
 
+    /// The lane of the account the running task works for (`in_lane`), made on its first call.
+    fn lane(&self) -> Arc<Lane> {
+        let account = LANE
+            .try_with(|id| *id)
+            .unwrap_or_else(|_| uuid::Uuid::nil());
+        let mut lanes = self.lanes.lock().unwrap_or_else(|e| e.into_inner());
+        lanes
+            .entry(account)
+            .or_insert_with(|| {
+                Arc::new(Lane {
+                    slots: Arc::new(Semaphore::new(AT_ONCE)),
+                    starts: Mutex::new(VecDeque::new()),
+                })
+            })
+            .clone()
+    }
+
     /// A place under the limit, or why none came free within `patience`.
-    async fn acquire(&self, patience: Duration) -> Result<tokio::sync::SemaphorePermit<'_>, Busy> {
-        if let Ok(permit) = tokio::time::timeout(patience, self.wait_for_turn()).await {
+    async fn acquire(&self, patience: Duration) -> Result<tokio::sync::OwnedSemaphorePermit, Busy> {
+        let lane = self.lane();
+        if let Ok(permit) = tokio::time::timeout(patience, self.wait_for_turn(&lane)).await {
             return Ok(permit);
         }
         let state = self.state.lock().await;
@@ -1421,26 +1460,33 @@ impl Limiter {
         })
     }
 
-    async fn wait_for_turn(&self) -> tokio::sync::SemaphorePermit<'_> {
-        let permit = self.slots.acquire().await.expect("limiter closed");
+    async fn wait_for_turn(&self, lane: &Lane) -> tokio::sync::OwnedSemaphorePermit {
+        let permit = lane
+            .slots
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("limiter closed");
         loop {
             let wait = {
-                let mut state = self.state.lock().await;
                 let now = TokioInstant::now();
-                while state
-                    .starts
+                let pause = {
+                    let state = self.state.lock().await;
+                    state.paused_until.filter(|t| *t > now).map(|t| t - now)
+                };
+                let mut starts = lane.starts.lock().await;
+                while starts
                     .front()
                     .is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(60))
                 {
-                    state.starts.pop_front();
+                    starts.pop_front();
                 }
-                let pause = state.paused_until.filter(|t| *t > now).map(|t| t - now);
-                let window = (state.starts.len() >= PER_MINUTE)
-                    .then(|| Duration::from_secs(60) - now.duration_since(state.starts[0]));
+                let window = (starts.len() >= PER_MINUTE)
+                    .then(|| Duration::from_secs(60) - now.duration_since(starts[0]));
                 match pause.max(window) {
                     Some(wait) => wait,
                     None => {
-                        state.starts.push_back(now);
+                        starts.push_back(now);
                         return permit;
                     }
                 }
@@ -1673,16 +1719,71 @@ mod tests {
             assert!(limiter.acquire(QUEUE_WAIT).await.is_ok());
         }
         assert!(start.elapsed() < Duration::from_secs(1));
-        // The next one over the limit waits at most 10 s for a place, then gives up instead of hanging for the rest of the minute.
+        // The next one over the limit waits 45 s for a place, then gives up instead of hanging for the rest of the minute.
         assert_eq!(
             limiter.acquire(QUEUE_WAIT).await.err(),
             Some(Busy::RateLimit)
         );
         let waited = start.elapsed();
         assert!(
-            waited >= Duration::from_secs(10) && waited < Duration::from_secs(11),
+            waited >= Duration::from_secs(45) && waited < Duration::from_secs(46),
             "{waited:?}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn each_account_has_its_own_minute_and_they_share_the_pause() {
+        let limiter = Limiter::new();
+        let (one, two) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let start = tokio::time::Instant::now();
+        in_lane(one, async {
+            for _ in 0..PER_MINUTE {
+                assert!(limiter.acquire(QUEUE_WAIT).await.is_ok());
+            }
+        })
+        .await;
+        // The first account's minute is full; the second starts at once.
+        in_lane(two, async {
+            for _ in 0..PER_MINUTE {
+                assert!(limiter.acquire(QUEUE_WAIT).await.is_ok());
+            }
+        })
+        .await;
+        assert!(start.elapsed() < Duration::from_secs(1));
+        // A call that waits gets its turn when the minute has passed, instead of an error.
+        let waited = tokio::time::Instant::now();
+        assert!(
+            in_lane(one, limiter.acquire(Duration::from_secs(75)))
+                .await
+                .is_ok()
+        );
+        assert!(waited.elapsed() >= Duration::from_secs(59));
+        // At most two at a time per account: a third waits for a place, another account does not.
+        tokio::time::advance(Duration::from_secs(61)).await;
+        let held = in_lane(one, async {
+            (
+                limiter.acquire(QUEUE_WAIT).await.unwrap(),
+                limiter.acquire(QUEUE_WAIT).await.unwrap(),
+            )
+        })
+        .await;
+        assert_eq!(
+            in_lane(one, limiter.acquire(Duration::from_secs(1)))
+                .await
+                .err(),
+            Some(Busy::RateLimit)
+        );
+        assert!(
+            in_lane(two, limiter.acquire(Duration::from_secs(1)))
+                .await
+                .is_ok()
+        );
+        drop(held);
+        // An error from e-Boekhouden pauses every account.
+        limiter.failed(Some(Duration::from_secs(6))).await;
+        let paused = tokio::time::Instant::now();
+        assert!(in_lane(two, limiter.acquire(QUEUE_WAIT)).await.is_ok());
+        assert!(paused.elapsed() >= Duration::from_secs(6));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1702,7 +1803,7 @@ mod tests {
             panic!("the call should give up because of the pause")
         };
         assert!(
-            left > Duration::from_secs(100) && left <= Duration::from_secs(110),
+            left > Duration::from_secs(70) && left <= Duration::from_secs(75),
             "{left:?}"
         );
     }
