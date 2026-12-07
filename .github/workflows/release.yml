@@ -146,13 +146,21 @@ jobs:
           security unlock-keychain -p "${keychain_password}" "${keychain}"
           printf '%s' "${APPLE_CERTIFICATE}" | base64 --decode > "${certificate}"
           security import "${certificate}" -f pkcs12 -k "${keychain}" -P "${APPLE_CERTIFICATE_PASSWORD}" -T /usr/bin/codesign
+          echo "The certificate is in the signing keychain."
           rm -f "${certificate}"
           # Apple's intermediate that issued the certificate: a runner without it finds no valid identity. Pinned,
           # so nothing else can be put into the chain.
           intermediate="${RUNNER_TEMP}/DeveloperIDG2CA.cer"
           curl --fail --silent --show-error --location --retry 3 https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer -o "${intermediate}"
           echo "f16cd3c54c7f83cea4bf1a3e6a0819c8aaa8e4a1528fd144715f350643d2df3a  ${intermediate}" | shasum -a 256 --check --quiet
-          security import "${intermediate}" -k "${keychain}"
+          # A runner that already trusts this intermediate refuses a second copy; the identity check below is what
+          # tells whether the chain is complete.
+          if ! imported="$(security import "${intermediate}" -k "${keychain}" 2>&1)"; then
+            case "${imported}" in
+              *"already exists"*) echo "The runner already has Apple's intermediate." ;;
+              *) echo "${imported}" >&2; exit 1 ;;
+            esac
+          fi
           rm -f "${intermediate}"
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${keychain_password}" "${keychain}" > /dev/null
           # In front of the keychains that are already searched, so codesign finds the identity by its name.
