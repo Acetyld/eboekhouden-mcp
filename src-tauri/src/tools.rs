@@ -421,9 +421,11 @@ pub struct MutatieArgs {
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct ArchiefUploadenArgs {
-    /// Volledig pad van het bestand op deze computer, bijvoorbeeld /Users/naam/Downloads/bon.pdf. Hoogstens 5 MB.
-    pub pad: String,
-    /// Naam in het archief (standaard de bestandsnaam).
+    /// Volledig pad van het bestand op de computer waar EB MCP draait, bijvoorbeeld /Users/naam/Downloads/bon.pdf. Hoogstens 5 MB. Of geef inhoud_base64.
+    pub pad: Option<String>,
+    /// Het bestand zelf in base64 (hoogstens 5 MB), in plaats van pad: voor een bestand dat niet op die computer staat, zoals een bijlage uit de chat. Geef dan ook naam, met extensie.
+    pub inhoud_base64: Option<String>,
+    /// Naam in het archief (standaard de bestandsnaam; verplicht bij inhoud_base64).
     pub naam: Option<String>,
     /// Id van de map in het digitaal archief (standaard de Basismap).
     pub map_id: Option<u64>,
@@ -1381,43 +1383,106 @@ fn rights_value(rights: Rights) -> Value {
     })
 }
 
-/// A file from this computer for the digitaal archief: its name and its bytes in base64, as `folder/upload` takes them,
-/// and what the proposal shows of it.
+/// A file a tool takes along: a path on the computer EB MCP runs on (`pad`), or the file itself in the call
+/// (`inhoud`, base64, with `naam`), for a client that cannot reach that computer's disk, such as an AI behind
+/// an MCP gateway. Exactly one of the two. Gives the name, the bytes and the path when there is one.
+pub(crate) fn file_in_call(
+    pad: Option<&str>,
+    inhoud: Option<&str>,
+    naam: Option<&str>,
+    max: u64,
+    too_big: &str,
+) -> Result<(String, Vec<u8>, Option<std::path::PathBuf>), String> {
+    use base64::Engine;
+    let naam = naam.map(str::trim).filter(|n| !n.is_empty());
+    let (name, bytes, path) = match (pad.map(str::trim).filter(|p| !p.is_empty()), inhoud) {
+        (Some(_), Some(_)) => {
+            return Err("Geef het bestand met een pad of met inhoud_base64, niet allebei".into())
+        }
+        (None, None) => {
+            return Err("Geef het bestand mee: het volledige pad, of de inhoud in base64 (inhoud_base64) met een naam".into())
+        }
+        (None, Some(inhoud)) => {
+            let name = naam.ok_or("Geef bij inhoud_base64 ook de bestandsnaam mee, met extensie (bijvoorbeeld bon.pdf)")?;
+            let inhoud = inhoud.trim();
+            // A data: URL is the same bytes with a prefix.
+            let inhoud = match inhoud.strip_prefix("data:") {
+                Some(rest) => rest.split_once(";base64,").map_or(inhoud, |(_, b64)| b64),
+                None => inhoud,
+            };
+            // Base64 is 4 characters per 3 bytes: refuse what is far too big before decoding it.
+            if inhoud.len() as u64 > max / 3 * 4 + 1024 {
+                return Err(too_big.into());
+            }
+            let clean: String = inhoud.chars().filter(|c| !c.is_whitespace()).collect();
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(clean.as_bytes())
+                .map_err(|_| "inhoud_base64 is geen geldige base64".to_owned())?;
+            (name.to_owned(), bytes, None)
+        }
+        (Some(pad), None) => {
+            let path = std::path::Path::new(pad);
+            if !path.is_absolute() {
+                return Err("Geef het volledige pad van het bestand op deze computer".into());
+            }
+            let meta = std::fs::metadata(path)
+                .map_err(|_| format!("Geen bestand gevonden op {}", path.display()))?;
+            if !meta.is_file() {
+                return Err(format!("{} is geen bestand", path.display()));
+            }
+            if meta.len() > max {
+                return Err(too_big.into());
+            }
+            let name = naam
+                .map(str::to_owned)
+                .or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .ok_or("Het bestand heeft geen naam")?;
+            let bytes =
+                std::fs::read(path).map_err(|_| format!("{} is niet te lezen", path.display()))?;
+            (name, bytes, Some(path.to_path_buf()))
+        }
+    };
+    if bytes.is_empty() {
+        return Err("Het bestand is leeg".into());
+    }
+    if bytes.len() as u64 > max {
+        return Err(too_big.into());
+    }
+    if name.chars().count() > 195 || name.contains(['/', '\\']) {
+        return Err("De bestandsnaam is te lang of bevat een schuine streep".into());
+    }
+    Ok((name, bytes, path))
+}
+
+/// A file for the digitaal archief: its name and its bytes in base64, as `folder/upload` takes them, and what
+/// the proposal shows of it.
 fn read_upload(
     path: &str,
+    name: Option<&str>,
+) -> Result<(String, String, u64, approvals::Attachment), String> {
+    read_upload_from(Some(path), None, name)
+}
+
+fn read_upload_from(
+    pad: Option<&str>,
+    inhoud: Option<&str>,
     name: Option<&str>,
 ) -> Result<(String, String, u64, approvals::Attachment), String> {
     use base64::Engine;
     /// The web app's own limit.
     const MAX: u64 = 5120 * 1024;
-    let path = std::path::Path::new(path.trim());
-    if !path.is_absolute() {
-        return Err("Geef het volledige pad van het bestand op deze computer".into());
-    }
-    let meta = std::fs::metadata(path)
-        .map_err(|_| format!("Geen bestand gevonden op {}", path.display()))?;
-    if !meta.is_file() {
-        return Err(format!("{} is geen bestand", path.display()));
-    }
-    if meta.len() == 0 {
-        return Err("Het bestand is leeg".into());
-    }
-    if meta.len() > MAX {
-        return Err(
-            "Het bestand is groter dan 5 MB; dat neemt het digitaal archief niet aan".into(),
-        );
-    }
-    let file_name = name
-        .map(str::trim)
-        .filter(|n| !n.is_empty())
-        .map(str::to_owned)
-        .or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned()))
-        .ok_or("Het bestand heeft geen naam")?;
-    if file_name.chars().count() > 195 || file_name.contains(['/', '\\']) {
-        return Err("De bestandsnaam is te lang of bevat een schuine streep".into());
-    }
-    let bytes = std::fs::read(path).map_err(|_| format!("{} is niet te lezen", path.display()))?;
-    let attachment = approvals::Attachment::new(path, &file_name, &bytes);
+    let (file_name, bytes, path) = file_in_call(
+        pad,
+        inhoud,
+        name,
+        MAX,
+        "Het bestand is groter dan 5 MB; dat neemt het digitaal archief niet aan",
+    )?;
+    let attachment = approvals::Attachment::new(
+        path.as_deref().unwrap_or(std::path::Path::new("")),
+        &file_name,
+        &bytes,
+    );
     Ok((
         file_name,
         base64::engine::general_purpose::STANDARD.encode(&bytes),
@@ -4095,15 +4160,15 @@ impl EbMcp {
                 };
                 // The attachment is read before the user is asked anything: a wrong path or a file that is too
                 // big is refused now, not after the booking.
-                let bijlage = match args.bijlage.as_deref() {
-                    Some(pad) => {
+                let bijlage = match (args.bijlage.as_deref(), args.bijlage_base64.as_deref()) {
+                    (None, None) => None,
+                    (pad, inhoud) => {
                         let (name, data, size, file) =
-                            read_upload(pad, args.bijlage_naam.as_deref())?;
+                            read_upload_from(pad, inhoud, args.bijlage_naam.as_deref())?;
                         // Akkoord shows the file that goes along, as it does for an upload.
                         run.attach(file);
                         Some((name, data, size))
                     }
-                    None => None,
                 };
                 let mut built = write::mutatie_nieuw(&args, &books, bankregel.as_ref())?;
                 if let Some((name, _, size)) = &bijlage {
@@ -4196,10 +4261,17 @@ impl EbMcp {
         const TOOL: &str = "archief_uploaden";
         let account = args.account.clone();
         self.write_tool(&context, TOOL, account.as_deref(), args, "Bestand geüpload", move |this, run, args| async move {
-            let (name, data, size, file) = read_upload(&args.pad, args.naam.as_deref())?;
+            let (name, data, size, file) = read_upload_from(
+                args.pad.as_deref(),
+                args.inhoud_base64.as_deref(),
+                args.naam.as_deref(),
+            )?;
             run.attach(file);
             let mut lines = vec![
-                line("Bestand", args.pad.trim()),
+                line(
+                    "Bestand",
+                    args.pad.as_deref().map_or("meegestuurd in de aanroep", str::trim),
+                ),
                 line("Naam in het archief", &name),
                 line("Grootte", format!("{} kB", size.div_ceil(1024))),
                 line("Map", args.map_id.map_or("Basismap".to_owned(), |id| format!("id {id}"))),
@@ -6056,7 +6128,7 @@ const CHAT_INSTRUCTIONS: &str = "Leest de boekhouding in e-Boekhouden van de acc
      Een geïmporteerde bankregel verwerken kan: bankregels geeft de onverwerkte regels met hun id, en mutatie_toevoegen met bankregel_id boekt de mutatie en verwerkt de regel in één keer, bij elke soort, ook een factuurbetaling. Boek geld van een bankregel nooit zonder bankregel_id: dan blijft de regel open staan en dreigt een dubbele boeking. \
      Een verkoopfactuur die gemaakt is maar nog niet verwerkt (verwerkt leeg bij facturen) heeft nog geen mutatie, dus een betaling kan er niet aan gekoppeld worden: verwerk hem eerst met factuur_verwerken. \
      Kan een bankregel nog niet geboekt worden (bijvoorbeeld omdat de factuur nog ontbreekt), zet er dan een opmerking bij met bankregel_opmerking_wijzigen, zoals \"wacht op factuur\". \
-     Tools met een pad (een bijlage bij mutatie_toevoegen, archief_uploaden, afschrift_inlezen) lezen dat pad op de server, niet op de computer van de gebruiker, en bestanden die een tool opslaat (bijlage_downloaden, pdf's) komen op de server terecht: gebruik die alleen als de gebruiker weet dat het bestand daar staat, en anders de EB MCP-app op zijn eigen computer. \
+     Tools met een pad (een bijlage bij mutatie_toevoegen, archief_uploaden, afschrift_inlezen) lezen dat pad op de server, niet op de computer van de gebruiker, en bestanden die een tool opslaat (bijlage_downloaden, pdf's) komen op de server terecht: gebruik die alleen als de gebruiker weet dat het bestand daar staat. Een bestand uit de chat (een bon, factuur of csv-afschrift) geef je mee in de aanroep zelf, in base64: bijlage_base64 met bijlage_naam bij mutatie_toevoegen, inhoud_base64 met naam bij archief_uploaden en afschrift_inlezen. \
      Een btw-aangifte, ICP-opgave of suppletie versturen, indienen of betalen kan EB MCP niet: dat doet de gebruiker zelf. Wel kan btwaangifte_betaallink de iDEAL-link van een verstuurde aangifte opzoeken: toon die link aan de gebruiker om zelf te openen, open of volg hem nooit zelf. \
      Is een account niet ingelogd of is zijn sessie verlopen, log het dan in met inloggen: de server heeft de inloggegevens zelf en jij ziet ze nooit. Mislukt dat, probeer het niet telkens opnieuw: herhaalde mislukte pogingen kunnen het account bij e-Boekhouden blokkeren. Vraagt e-Boekhouden om een bevestiging per mail (inloggen vanaf een nieuwe plek), zeg dat dan tegen de gebruiker. \
      Staat er meer dan één account in EB MCP, dan moet elke tool de account-parameter meekrijgen; status zegt welke accounts er zijn.";
@@ -6460,6 +6532,31 @@ mod tests {
         let other = json!({"data": [{"id": 1}], "colMetadata": [{"name": "id", "readerIndex": 0}]});
         assert_eq!(named_rows(other.clone()), other);
         assert_eq!(named_rows(json!({"valid": true})), json!({"valid": true}));
+    }
+
+    #[test]
+    fn a_file_can_come_along_in_the_call_in_base64() {
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(b"%PDF-1.7 bon");
+        let (name, data, size, attachment) =
+            read_upload_from(None, Some(&format!(" {b64}\n")), Some("bon.pdf")).unwrap();
+        assert_eq!((name.as_str(), data.as_str(), size), ("bon.pdf", b64.as_str(), 12));
+        assert_eq!(attachment.path, "");
+        assert!(!attachment.preview(b"%PDF-1.7 bon").changed);
+        // A data: URL is the same file.
+        let url = format!("data:application/pdf;base64,{b64}");
+        assert_eq!(read_upload_from(None, Some(&url), Some("bon.pdf")).unwrap().1, b64);
+        let err = |pad: Option<&str>, inhoud: Option<&str>, naam: Option<&str>| {
+            read_upload_from(pad, inhoud, naam).unwrap_err()
+        };
+        assert!(err(None, Some(&b64), None).contains("bestandsnaam"));
+        assert!(err(None, Some("geen base64!"), Some("bon.pdf")).contains("geen geldige base64"));
+        assert!(err(None, Some(""), Some("bon.pdf")).contains("leeg"));
+        assert!(err(Some("/tmp/bon.pdf"), Some(&b64), Some("bon.pdf")).contains("niet allebei"));
+        assert!(err(None, None, None).contains("inhoud_base64"));
+        assert!(err(None, Some(&b64), Some("map/bon.pdf")).contains("schuine streep"));
+        let big = base64::engine::general_purpose::STANDARD.encode(vec![1u8; 5120 * 1024 + 1]);
+        assert!(err(None, Some(&big), Some("groot.pdf")).contains("groter dan 5 MB"));
     }
 
     #[test]

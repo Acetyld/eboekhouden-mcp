@@ -170,8 +170,10 @@ impl Attachment {
             name: self.name.clone(),
             kind: self.kind.clone(),
             size: sent.len() as u64,
-            changed: std::fs::read(&self.path)
-                .map_or(true, |now| fingerprint(&now) != self.fingerprint),
+            // A file sent along in the call has no path: there is nothing on disk to change.
+            changed: !self.path.is_empty()
+                && std::fs::read(&self.path)
+                    .map_or(true, |now| fingerprint(&now) != self.fingerprint),
             data: base64::engine::general_purpose::STANDARD.encode(sent),
         }
     }

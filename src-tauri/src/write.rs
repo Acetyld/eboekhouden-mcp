@@ -536,9 +536,11 @@ pub struct MutatieToevoegenArgs {
     pub boekstuk: Option<String>,
     /// Id van een onverwerkte bankregel (uit bankregels): die is daarmee verwerkt. EB MCP zoekt de regel eerst op en weigert een id dat niet (meer) bij de onverwerkte regels staat. Zonder omschrijving krijgt de boeking de tekst van de bankregel.
     pub bankregel_id: Option<u64>,
-    /// Volledig pad van een bestand op deze computer (de factuur of bon, hoogstens 5 MB): na de boeking zet EB MCP het in het digitaal archief (Basismap) en koppelt het aan de nieuwe mutatie, met hetzelfde akkoord. Zelfde regels als archief_uploaden.
+    /// Volledig pad van een bestand op de computer waar EB MCP draait (de factuur of bon, hoogstens 5 MB): na de boeking zet EB MCP het in het digitaal archief (Basismap) en koppelt het aan de nieuwe mutatie, met hetzelfde akkoord. Zelfde regels als archief_uploaden. Of geef bijlage_base64.
     pub bijlage: Option<String>,
-    /// Naam van de bijlage in het archief. Standaard de bestandsnaam.
+    /// De bijlage zelf in base64 (hoogstens 5 MB), in plaats van bijlage: voor een bestand dat niet op die computer staat, zoals een bon uit de chat. Geef dan ook bijlage_naam, met extensie.
+    pub bijlage_base64: Option<String>,
+    /// Naam van de bijlage in het archief. Standaard de bestandsnaam; verplicht bij bijlage_base64.
     pub bijlage_naam: Option<String>,
     /// Naam van het account in EB MCP, zoals status hem noemt. Verplicht zodra er meer dan één account in EB MCP staat.
     pub account: Option<String>,
@@ -3486,6 +3488,7 @@ mod tests {
             bankregel_id: None,
             bijlage: None,
             bijlage_naam: None,
+            bijlage_base64: None,
             account: None,
         }
     }

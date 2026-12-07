@@ -47,8 +47,12 @@ pub struct KolommenArg {
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct AfschriftInlezenArgs {
-    /// Volledig pad van het csv-bestand op deze computer (komma, puntkomma of tab; met of zonder kopregel).
-    pub pad: String,
+    /// Volledig pad van het csv-bestand op de computer waar EB MCP draait (komma, puntkomma of tab; met of zonder kopregel). Of geef inhoud_base64.
+    pub pad: Option<String>,
+    /// Het csv-bestand zelf in base64 (hoogstens 5 MB), in plaats van pad: voor een bestand dat niet op die computer staat, zoals een afschrift uit de chat. Geef dan ook naam.
+    pub inhoud_base64: Option<String>,
+    /// Naam van het bestand, met extensie (verplicht bij inhoud_base64).
+    pub naam: Option<String>,
     /// Code van de grootboekrekening waarop het afschrift wordt ingelezen, bijvoorbeeld "1010" of "1820". Alleen een rekening die e-Boekhouden bij Digitaal afschrift uploaden aanbiedt (bank, giro, creditcard).
     pub rekening: String,
     /// Regels die volgens jou niet mee hoeven, als voorstel: de gebruiker ziet elke regel in EB MCP, zet een regel aan of uit en beslist zelf. Elke regel let op één ding.
@@ -63,28 +67,19 @@ pub struct AfschriftInlezenArgs {
     pub account: Option<String>,
 }
 
-/// The bytes of the statement on this computer and the name it has there.
-fn read_statement(path: &str) -> Result<(String, Vec<u8>), String> {
-    let path = std::path::Path::new(path.trim());
-    if !path.is_absolute() {
-        return Err("Geef het volledige pad van het bestand op deze computer".into());
-    }
-    let meta = std::fs::metadata(path)
-        .map_err(|_| format!("Geen bestand gevonden op {}", path.display()))?;
-    if !meta.is_file() {
-        return Err(format!("{} is geen bestand", path.display()));
-    }
-    if meta.len() == 0 {
-        return Err("Het bestand is leeg".into());
-    }
-    if meta.len() > crate::statement::MAX_BYTES {
-        return Err("Het bestand is groter dan 5 MB; splits het in delen".into());
-    }
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .ok_or("Het bestand heeft geen naam")?;
-    let bytes = std::fs::read(path).map_err(|_| format!("{} is niet te lezen", path.display()))?;
+/// The bytes of the statement and its name: from a path, or sent along in the call.
+fn read_statement(
+    pad: Option<&str>,
+    inhoud: Option<&str>,
+    naam: Option<&str>,
+) -> Result<(String, Vec<u8>), String> {
+    let (name, bytes, _) = super::file_in_call(
+        pad,
+        inhoud,
+        naam,
+        crate::statement::MAX_BYTES,
+        "Het bestand is groter dan 5 MB; splits het in delen",
+    )?;
     if bytes.starts_with(b"%PDF") || bytes.starts_with(b"PK") || bytes.contains(&0) {
         return Err(format!(
             "{name} is geen csv: EB MCP leest een afschrift als tekst met een regel per boeking. Exporteer het bij de bank als csv."
@@ -330,7 +325,11 @@ impl EbMcp {
             args,
             "Afschrift ingelezen; data.ingelezen is het aantal nieuwe bankregels",
             move |this, run, args| async move {
-                let (name, bytes) = read_statement(&args.pad)?;
+                let (name, bytes) = read_statement(
+                    args.pad.as_deref(),
+                    args.inhoud_base64.as_deref(),
+                    args.naam.as_deref(),
+                )?;
                 let ledgers = ledgers_of(
                     &this
                         .fetch(&run, "grootboekrekening/bankgiro", Vec::new())
@@ -482,7 +481,9 @@ mod tests {
 
     fn args() -> AfschriftInlezenArgs {
         AfschriftInlezenArgs {
-            pad: "/tmp/kaart.csv".into(),
+            pad: Some("/tmp/kaart.csv".into()),
+            inhoud_base64: None,
+            naam: None,
             rekening: "1820".into(),
             overslaan: None,
             kolommen: None,
@@ -597,19 +598,19 @@ mod tests {
     #[test]
     fn refuses_a_file_that_is_not_there_or_not_text() {
         assert!(
-            read_statement("kaart.csv")
+            read_statement(Some("kaart.csv"), None, None)
                 .unwrap_err()
                 .contains("volledige pad")
         );
         let dir = std::env::temp_dir().join(format!("ebmcp-afschrift-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         assert!(
-            read_statement(dir.join("weg.csv").to_str().unwrap())
+            read_statement(Some(dir.join("weg.csv").to_str().unwrap()), None, None)
                 .unwrap_err()
                 .contains("Geen bestand gevonden")
         );
         assert!(
-            read_statement(dir.to_str().unwrap())
+            read_statement(Some(dir.to_str().unwrap()), None, None)
                 .unwrap_err()
                 .contains("is geen bestand")
         );
@@ -621,7 +622,7 @@ mod tests {
             let path = dir.join(name);
             std::fs::write(&path, bytes).unwrap();
             assert!(
-                read_statement(path.to_str().unwrap())
+                read_statement(Some(path.to_str().unwrap()), None, None)
                     .unwrap_err()
                     .contains(part),
                 "{name}"
@@ -630,7 +631,7 @@ mod tests {
         let path = dir.join("kaart.csv");
         std::fs::write(&path, CARD).unwrap();
         assert_eq!(
-            read_statement(path.to_str().unwrap()).unwrap(),
+            read_statement(Some(path.to_str().unwrap()), None, None).unwrap(),
             ("kaart.csv".to_owned(), CARD.to_vec())
         );
         let _ = std::fs::remove_dir_all(&dir);
