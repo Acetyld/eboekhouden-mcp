@@ -205,12 +205,16 @@ jobs:
           # The Developer ID's name, or "-" for an ad-hoc signature (Prepare signing). Tauri signs the app with it and,
           # given the three values below, has Apple notarize the app and staples the ticket to it.
           APPLE_SIGNING_IDENTITY: ${{ steps.signing.outputs.identity }}
-          APPLE_ID: ${{ steps.signing.outputs.notarize == 'true' && secrets.APPLE_ID || '' }}
-          APPLE_PASSWORD: ${{ steps.signing.outputs.notarize == 'true' && secrets.APPLE_PASSWORD || '' }}
-          APPLE_TEAM_ID: ${{ steps.signing.outputs.notarize == 'true' && secrets.APPLE_TEAM_ID || '' }}
+          NOTARIZE: ${{ steps.signing.outputs.notarize }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           TAURI_BUNDLER_DMG_IGNORE_CI: 'true'
         run: |
           set -euo pipefail
+          # Tauri notarizes as soon as these three exist, also when they are empty, and an ad-hoc signed app cannot
+          # be notarized: without a Developer ID they must not be there at all.
+          if [ "${NOTARIZE}" != "true" ]; then unset APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; fi
           if [ -n "${SPARKLE_PUBLIC_KEY}" ] && [ -n "${TAURI_UPDATER_PUBKEY}" ]; then
             config="$(node scripts/release-config.mjs "${VERSION}" "${BUILD}")"
           elif [ "${TAG}" = "true" ]; then
