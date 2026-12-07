@@ -10,6 +10,12 @@ name: Release
 # Repository variables: SPARKLE_PUBLIC_KEY, TAURI_UPDATER_PUBKEY (public halves, scripts/release-config.mjs).
 # Repository secrets: SPARKLE_PRIVATE_KEY (EdDSA), TAURI_SIGNING_PRIVATE_KEY and TAURI_SIGNING_PRIVATE_KEY_PASSWORD.
 # The private keys live in 1Password and are never rotated: installed apps trust only these keys.
+#
+# The macOS app is signed with a Developer ID and notarized by Apple when all five of these secrets are set:
+# APPLE_CERTIFICATE (the Developer ID Application certificate with its key, a .p12 in base64),
+# APPLE_CERTIFICATE_PASSWORD, APPLE_ID, APPLE_PASSWORD (an app-specific password) and APPLE_TEAM_ID. With none of
+# them (a fork, a pull request from one) the app gets an ad-hoc signature, as it had before. A tag that finds only
+# some of them fails: a release must not fall back to an ad-hoc signature by accident.
 
 on:
   push:
@@ -94,6 +100,97 @@ jobs:
           # Only main's cache is within reach of later tags; one saved by a tag or a pull request just fills the quota.
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: npm ci
+
+      # Decides how the macOS app is signed and, for a Developer ID, puts the certificate in a keychain of its own that
+      # lasts for this job. Sparkle ships ad-hoc signed and Apple notarizes only code signed by the app's own team, so
+      # its helpers are signed here, inside out, before Tauri copies the framework into the app.
+      - name: Prepare signing (macOS)
+        id: signing
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          TAG: ${{ github.ref_type == 'tag' }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          missing=()
+          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+            [ -n "${!name}" ] || missing+=("${name}")
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            if [ "${#missing[@]}" -lt 5 ]; then
+              if [ "${TAG}" = "true" ]; then
+                echo "A release is signed with a Developer ID or not at all. Missing: ${missing[*]}." >&2
+                exit 1
+              fi
+              echo "::warning::Ad-hoc signature: these secrets are missing: ${missing[*]}."
+            else
+              echo "No Developer ID here: an ad-hoc signature, so Apple Silicon runs the app once the quarantine is lifted."
+            fi
+            echo "identity=-" >> "${GITHUB_OUTPUT}"
+            echo "notarize=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          keychain="${RUNNER_TEMP}/signing.keychain-db"
+          keychain_password="$(openssl rand -hex 24)"
+          certificate="${RUNNER_TEMP}/certificate.p12"
+          security create-keychain -p "${keychain_password}" "${keychain}"
+          security set-keychain-settings -lut 21600 "${keychain}"
+          security unlock-keychain -p "${keychain_password}" "${keychain}"
+          printf '%s' "${APPLE_CERTIFICATE}" | base64 --decode > "${certificate}"
+          security import "${certificate}" -f pkcs12 -k "${keychain}" -P "${APPLE_CERTIFICATE_PASSWORD}" -T /usr/bin/codesign
+          rm -f "${certificate}"
+          # Apple's intermediate that issued the certificate: a runner without it finds no valid identity. Pinned,
+          # so nothing else can be put into the chain.
+          intermediate="${RUNNER_TEMP}/DeveloperIDG2CA.cer"
+          curl --fail --silent --show-error --location --retry 3 https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer -o "${intermediate}"
+          echo "f16cd3c54c7f83cea4bf1a3e6a0819c8aaa8e4a1528fd144715f350643d2df3a  ${intermediate}" | shasum -a 256 --check --quiet
+          security import "${intermediate}" -k "${keychain}"
+          rm -f "${intermediate}"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${keychain_password}" "${keychain}" > /dev/null
+          # In front of the keychains that are already searched, so codesign finds the identity by its name.
+          existing=()
+          while IFS= read -r line; do
+            line="${line#"${line%%[![:space:]]*}"}"
+            line="${line#\"}"; line="${line%\"}"
+            if [ -n "${line}" ]; then existing+=("${line}"); fi
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "${keychain}" ${existing[@]+"${existing[@]}"}
+
+          # Only an identity whose chain to Apple checks out is listed as valid, so this also catches a certificate
+          # that expired or was revoked.
+          identity="$(security find-identity -v -p codesigning "${keychain}" | sed -nE 's/.*"(Developer ID Application: [^"]+)".*/\1/p' | head -n 1)"
+          if [ -z "${identity}" ]; then
+            echo "APPLE_CERTIFICATE holds no valid Developer ID Application identity:" >&2
+            security find-identity -p codesigning "${keychain}" >&2
+            exit 1
+          fi
+          case "${identity}" in
+            *"(${APPLE_TEAM_ID})") ;;
+            *) echo "The certificate is not of team APPLE_TEAM_ID." >&2; exit 1 ;;
+          esac
+
+          npm run sparkle
+          framework=".sparkle/Sparkle.framework"
+          version="${framework}/Versions/B"
+          test -d "${version}" || { echo "Sparkle.framework has no Versions/B: check the signing paths below." >&2; exit 1; }
+          sign() { codesign --force --timestamp --options runtime --sign "${identity}" "$@"; }
+          sign "${version}/XPCServices/Installer.xpc"
+          # The downloader keeps the entitlements Sparkle gave it.
+          sign --preserve-metadata=entitlements "${version}/XPCServices/Downloader.xpc"
+          sign "${version}/Autoupdate"
+          sign "${version}/Updater.app"
+          sign "${framework}"
+          codesign --verify --deep --strict "${framework}"
+
+          echo "identity=${identity}" >> "${GITHUB_OUTPUT}"
+          echo "notarize=true" >> "${GITHUB_OUTPUT}"
+
       - name: Build and bundle
         shell: bash
         env:
@@ -105,8 +202,12 @@ jobs:
           SPARKLE_PUBLIC_KEY: ${{ vars.SPARKLE_PUBLIC_KEY }}
           TAURI_UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY }}
           TAG: ${{ github.ref_type == 'tag' }}
-          # No Apple Developer ID yet: an ad-hoc signature, so Apple Silicon runs the app once the quarantine is lifted.
-          APPLE_SIGNING_IDENTITY: '-'
+          # The Developer ID's name, or "-" for an ad-hoc signature (Prepare signing). Tauri signs the app with it and,
+          # given the three values below, has Apple notarize the app and staples the ticket to it.
+          APPLE_SIGNING_IDENTITY: ${{ steps.signing.outputs.identity }}
+          APPLE_ID: ${{ steps.signing.outputs.notarize == 'true' && secrets.APPLE_ID || '' }}
+          APPLE_PASSWORD: ${{ steps.signing.outputs.notarize == 'true' && secrets.APPLE_PASSWORD || '' }}
+          APPLE_TEAM_ID: ${{ steps.signing.outputs.notarize == 'true' && secrets.APPLE_TEAM_ID || '' }}
           TAURI_BUNDLER_DMG_IGNORE_CI: 'true'
         run: |
           set -euo pipefail
@@ -122,6 +223,48 @@ jobs:
           # Windows Installer only takes numeric versions, so a prerelease ships the setup.exe alone.
           if [ "${PRERELEASE}" = "true" ]; then BUNDLES="${BUNDLES//,msi/}"; fi
           npx tauri build --target "${TARGET}" --bundles "${BUNDLES}" --config "${config}"
+
+      # Tauri notarizes the app; the disk image around it is what people download, so it gets a ticket of its own
+      # and opens without a warning, also offline. Then everything is checked the way Gatekeeper will check it.
+      - name: Notarize the disk image (macOS)
+        if: runner.os == 'macOS' && steps.signing.outputs.notarize == 'true'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          IDENTITY: ${{ steps.signing.outputs.identity }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          bundle="src-tauri/target/${TARGET}/release/bundle"
+          app="${bundle}/macos/EB MCP.app"
+          shopt -s nullglob
+          images=("${bundle}"/dmg/*.dmg)
+          [ "${#images[@]}" -eq 1 ] || { echo "Expected one disk image, found: ${images[*]}" >&2; exit 1; }
+          image="${images[0]}"
+
+          # Every piece of code in the app is of this team, has the hardened runtime and carries Apple's ticket.
+          codesign --verify --deep --strict --verbose=2 "${app}"
+          while IFS= read -r -d '' code; do
+            details="$(codesign --display --verbose=2 "${code}" 2>&1)"
+            grep -q "^TeamIdentifier=${APPLE_TEAM_ID}$" <<< "${details}" || { echo "Not signed by the team: ${code}" >&2; exit 1; }
+          done < <(find "${app}" \( -name '*.app' -o -name '*.xpc' -o -name '*.framework' -o -name Autoupdate -o -path '*/Contents/MacOS/*' \) -not -type l -print0)
+          xcrun stapler validate "${app}"
+          spctl --assess --type execute --verbose=2 "${app}"
+
+          codesign --force --timestamp --sign "${IDENTITY}" "${image}"
+          xcrun notarytool submit "${image}" --apple-id "${APPLE_ID}" --password "${APPLE_PASSWORD}" --team-id "${APPLE_TEAM_ID}" --wait --output-format json | tee notarization.json
+          [ "$(node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync("notarization.json","utf8")).status ?? "")')" = "Accepted" ] || { echo "Apple did not accept the disk image." >&2; exit 1; }
+          rm -f notarization.json
+          xcrun stapler staple "${image}"
+          xcrun stapler validate "${image}"
+          spctl --assess --type open --context context:primary-signature --verbose=2 "${image}"
+
+      - name: Remove the signing keychain (macOS)
+        if: always() && runner.os == 'macOS' && steps.signing.outputs.notarize == 'true'
+        shell: bash
+        run: security delete-keychain "${RUNNER_TEMP}/signing.keychain-db"
 
       - name: Collect files
         shell: bash

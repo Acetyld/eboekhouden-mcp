@@ -3,8 +3,10 @@
 <plist version="1.0">
 <dict>
   <!-- The app runs with the hardened runtime. Library validation only accepts code signed with the app's own Team ID,
-       and the release is ad-hoc signed (no Team ID) while it loads Sparkle.framework at runtime (src/updates.rs), so
-       it is turned off. Drop this once the app is signed with a Developer ID. -->
+       and the app loads Sparkle.framework at runtime (src/updates.rs). A build without a Developer ID is ad-hoc signed
+       (no Team ID), so it is turned off. A release signed with a Developer ID signs Sparkle with the same team
+       (.github/workflows/release.yml) and no longer needs this: drop it there once such a release has been seen
+       loading Sparkle, because an app that cannot load it cannot update itself any more. -->
   <key>com.apple.security.cs.disable-library-validation</key>
   <true/>
 </dict>
