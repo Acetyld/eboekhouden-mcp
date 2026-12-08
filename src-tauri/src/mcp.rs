@@ -1117,6 +1117,10 @@ mod tests {
         assert_eq!(seen.lock().unwrap().len(), 1, "nothing more went out");
         assert!(state.cannot_approve(true).is_some());
         assert!(state.cannot_approve(false).is_none());
+        // Behind a phone approval (the gateway's mcp-gate) the chat may approve those too, when asked for.
+        state.set_chat_approval_danger(true);
+        assert!(state.cannot_approve(true).is_none());
+        state.set_chat_approval_danger(false);
 
         // Akkoord in de chat off: nobody can approve on a server, so a change that asks is refused at once
         // instead of waiting for a yes that cannot come.
@@ -3110,6 +3114,85 @@ mod tests {
         );
         let (_, status) = call("akkoord_status", serde_json::json!({"voorstel_id": id})).await;
         assert!(status.contains("\"status\":\"uitgevoerd\""), "{status}");
+
+        // On a server behind a phone approval (EB_MCP_CHAT_APPROVAL_DANGER), the chat approves a deletion too:
+        // the call waits, akkoord_geven with the user's words runs it. A new MCP session sees akkoord_geven.
+        state.set_headless();
+        state.set_chat_approval(true);
+        state.set_chat_approval_danger(true);
+        state
+            .accounts
+            .update(account.id, input(Rights::AUTO))
+            .unwrap();
+        let server_init = post(
+            serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}}),
+            None,
+        )
+        .await
+        .unwrap();
+        let server_session = server_init
+            .headers()
+            .get("mcp-session-id")
+            .map(|v| v.to_str().unwrap().to_owned());
+        post(
+            serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            server_session.clone(),
+        )
+        .await
+        .unwrap();
+        let on_server = |tool: &'static str, arguments: serde_json::Value| {
+            let request = post(
+                serde_json::json!({"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": tool, "arguments": arguments}}),
+                server_session.clone(),
+            );
+            async move {
+                let body = request.await.unwrap().text().await.unwrap();
+                let answer = serde_json::from_str::<serde_json::Value>(&body)
+                    .ok()
+                    .unwrap_or_else(|| {
+                        body.lines()
+                            .filter_map(|l| l.strip_prefix("data:"))
+                            .filter_map(|d| {
+                                serde_json::from_str::<serde_json::Value>(d.trim()).ok()
+                            })
+                            .find(|v| v.get("id").is_some())
+                            .unwrap_or_else(|| panic!("no JSON-RPC answer in {body}"))
+                    });
+                (
+                    answer["result"]["isError"] == true,
+                    answer["result"]["content"][0]["text"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                )
+            }
+        };
+        let deletes_before = made()
+            .iter()
+            .filter(|c| c.starts_with("delete mutaties"))
+            .count();
+        let (is_error, text) =
+            on_server("mutatie_verwijderen", serde_json::json!({"nr": 16})).await;
+        assert!(!is_error, "{text}");
+        let id = waiting_id(&text);
+        let (is_error, text) = on_server(
+            "akkoord_geven",
+            serde_json::json!({"voorstel_id": id, "antwoord_van_de_gebruiker": "ja, verwijder mutatie 16"}),
+        )
+        .await;
+        assert!(!is_error, "{text}");
+        assert_eq!(
+            settled(&state, id).await.status,
+            crate::approvals::Status::Done
+        );
+        assert_eq!(
+            made()
+                .iter()
+                .filter(|c| c.starts_with("delete mutaties"))
+                .count(),
+            deletes_before + 1,
+            "approved in the chat: deleted once"
+        );
     }
 
     #[test]

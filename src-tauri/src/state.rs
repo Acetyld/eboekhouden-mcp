@@ -103,6 +103,11 @@ pub struct AppState {
     /// `eb-mcp-server`: there is no window, so nobody can approve there. A change that needs approval is then
     /// refused, unless it is one the chat may approve (`chat_approval`, adding and changing only).
     headless: AtomicBool,
+    /// `eb-mcp-server` with `EB_MCP_CHAT_APPROVAL_DANGER`: the chat may also approve deleting, sending and
+    /// far-reaching changes. For a server that only a phone approval opens (the Bifrost gateway's mcp-gate: the
+    /// user unlocks it with Face ID for a few hours); off by default, see `cannot_approve`. EB MCP still cannot
+    /// check the yes itself: the AI client passes it on.
+    chat_approval_danger: AtomicBool,
     /// When EB MCP last signed an account in again by itself after its session expired (`revive`).
     revived: Mutex<HashMap<Uuid, Instant>>,
 }
@@ -139,6 +144,7 @@ impl AppState {
             approval_wait_secs: AtomicU64::new(0),
             chat_approval: AtomicBool::new(false),
             headless: AtomicBool::new(false),
+            chat_approval_danger: AtomicBool::new(false),
             revived: Mutex::default(),
         }
     }
@@ -151,6 +157,16 @@ impl AppState {
     /// Turns approval through the chat on; set once at the start, before the server takes calls.
     pub fn set_chat_approval(&self, on: bool) {
         self.chat_approval.store(on, Ordering::Relaxed);
+    }
+
+    /// Whether the chat may also approve deleting, sending and far-reaching changes (`chat_approval_danger`).
+    pub fn chat_approval_danger(&self) -> bool {
+        self.chat_approval() && self.chat_approval_danger.load(Ordering::Relaxed)
+    }
+
+    /// Lets the chat approve deleting, sending and far-reaching changes too; set once at the start.
+    pub fn set_chat_approval_danger(&self, on: bool) {
+        self.chat_approval_danger.store(on, Ordering::Relaxed);
     }
 
     /// Whether EB MCP runs without a window (`eb-mcp-server`).
@@ -176,7 +192,7 @@ impl AppState {
                 "Deze wijziging vraagt akkoord en op deze server kan niemand akkoord geven: er is geen venster en akkoord in de chat staat uit. Er is niets gewijzigd. Probeer het niet opnieuw; de gebruiker doet dit in e-Boekhouden zelf of met de EB MCP-app.",
             );
         }
-        danger.then_some(
+        (danger && !self.chat_approval_danger()).then_some(
             "Verwijderen, versturen en ingrijpende wijzigingen vragen akkoord in een venster van EB MCP, en dat heeft deze server niet: akkoord in de chat geldt alleen voor boeken en wijzigen. Er is niets gewijzigd. Probeer het niet opnieuw; de gebruiker doet dit in e-Boekhouden zelf of met de EB MCP-app.",
         )
     }
@@ -857,7 +873,7 @@ impl AppState {
     }
 
     fn not_signed_in(&self, path: &str, query: &[(String, String)], label: &str) -> ApiCall {
-        not_signed_in(path, query, label, self.chat_approval())
+        not_signed_in(path, query, label, self.headless())
     }
 
     fn label_of(&self, account_id: Uuid) -> String {
@@ -883,7 +899,7 @@ fn not_signed_in(path: &str, query: &[(String, String)], label: &str, headless: 
         bytes: 0,
         rows: None,
         json: None,
-        // On the gateway (chat approval) there is no menu-bar app to point at.
+        // On a server there is no menu-bar app to point at.
         error: Some(if headless {
             format!("Niet ingelogd bij {label}. Log in met de tool inloggen.")
         } else {
@@ -952,7 +968,7 @@ mod tests {
     #[tokio::test]
     async fn on_the_gateway_the_sign_in_hint_names_no_menu_bar() {
         let state = state_with(Arc::new(FakeJar::default()), "http://127.0.0.1:9/v1/api/");
-        state.set_chat_approval(true);
+        state.set_headless();
         let call = state
             .api_get(Uuid::new_v4(), "relatie/gridtable", &[], None, "test")
             .await;

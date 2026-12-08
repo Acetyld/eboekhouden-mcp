@@ -15,6 +15,10 @@
 //!   `akkoord_geven`, which it may do only after the user said yes to that change in the chat (tools.rs). The
 //!   server cannot check that the user said it, so deleting, sending and far-reaching changes stay refused
 //!   either way: they only run for an account that allows them without approval.
+//! - `EB_MCP_CHAT_APPROVAL_DANGER` (default `false`, only with `EB_MCP_CHAT_APPROVAL`): the chat may also approve
+//!   deleting, sending and far-reaching changes. Only for a server that a phone approval of the user opens,
+//!   such as the Bifrost gateway's mcp-gate (Face ID, then open for a few hours). EB MCP still cannot check the
+//!   yes in the chat itself.
 //! - `EB_MCP_FILES` (optional, an existing folder): the only folder a tool reads a file from by path (`pad`) or
 //!   saves a file in (`map`). Without it both are refused, and a file comes in the call or through the upload
 //!   service (upload.rs). A path is followed through its links first, so a link out of the folder is refused.
@@ -42,6 +46,7 @@ pub struct Config {
     pub keep_signed_in: bool,
     pub idle_minutes: u32,
     pub chat_approval: bool,
+    pub chat_approval_danger: bool,
     pub files: Option<PathBuf>,
     pub credentials: HashMap<Uuid, (String, String)>,
 }
@@ -93,6 +98,16 @@ impl Config {
             None => 30,
         };
         let chat_approval = flag(var("EB_MCP_CHAT_APPROVAL"), false, "EB_MCP_CHAT_APPROVAL")?;
+        let chat_approval_danger = flag(
+            var("EB_MCP_CHAT_APPROVAL_DANGER"),
+            false,
+            "EB_MCP_CHAT_APPROVAL_DANGER",
+        )?;
+        if chat_approval_danger && !chat_approval {
+            return Err(
+                "EB_MCP_CHAT_APPROVAL_DANGER vraagt ook EB_MCP_CHAT_APPROVAL=true".to_owned(),
+            );
+        }
         let files = match var("EB_MCP_FILES")
             .map(|f| f.trim().to_owned())
             .filter(|f| !f.is_empty())
@@ -128,6 +143,7 @@ impl Config {
                 keep_signed_in,
                 idle_minutes,
                 chat_approval,
+                chat_approval_danger,
                 files,
                 credentials,
             },
@@ -198,6 +214,7 @@ pub async fn run(config: Config, accounts: AccountStore) -> Result<(), String> {
     state.set_approval_wait(None);
     state.set_headless();
     state.set_chat_approval(config.chat_approval);
+    state.set_chat_approval_danger(config.chat_approval_danger);
     crate::tools::limit_files_to(config.files.clone());
 
     let signing = state.clone();
@@ -256,7 +273,7 @@ pub async fn run(config: Config, accounts: AccountStore) -> Result<(), String> {
     });
 
     log::info!(
-        "EB MCP {} serves {} on {} (hosts {}), {} account(s), Blijf ingelogd {}, akkoord in de chat {}, bestanden {}",
+        "EB MCP {} serves {} on {} (hosts {}), {} account(s), Blijf ingelogd {}, akkoord in de chat {}{}, bestanden {}",
         env!("CARGO_PKG_VERSION"),
         mcp::PATH,
         config.listen,
@@ -264,6 +281,11 @@ pub async fn run(config: Config, accounts: AccountStore) -> Result<(), String> {
         account_count,
         if keep { "aan" } else { "uit" },
         if config.chat_approval { "aan" } else { "uit" },
+        if config.chat_approval_danger {
+            " (ook verwijderen, versturen en ingrijpend)"
+        } else {
+            ""
+        },
         config
             .files
             .as_ref()
@@ -420,6 +442,26 @@ mod tests {
         assert!(error.contains("EB_MCP_FILES"), "{error}");
         let file = env(dir.join("accounts.json").display().to_string());
         assert!(Config::from(|n| file.get(n).cloned()).is_err());
+    }
+
+    /// Approving deleting, sending and far-reaching changes in the chat is asked for, and only with chat approval.
+    #[test]
+    fn reads_chat_approval_for_danger_only_with_chat_approval() {
+        let (dir, _) = dir_with_account();
+        let env = |chat: &str| -> HashMap<&str, String> {
+            [
+                ("EB_MCP_TOKEN", "x".repeat(40)),
+                ("EB_MCP_DATA", dir.display().to_string()),
+                ("EB_MCP_CHAT_APPROVAL", chat.to_owned()),
+                ("EB_MCP_CHAT_APPROVAL_DANGER", "true".to_owned()),
+            ]
+            .into()
+        };
+        let on = env("true");
+        let (config, _) = Config::from(|n| on.get(n).cloned()).unwrap();
+        assert!(config.chat_approval && config.chat_approval_danger);
+        let off = env("false");
+        assert!(Config::from(|n| off.get(n).cloned()).is_err());
     }
 
     #[test]
