@@ -412,6 +412,50 @@ pub struct MutatieArgs {
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct MutatiesMetRegelsArgs {
+    /// Mutatienummers, hoogstens 25 per aanroep.
+    pub nrs: Vec<u64>,
+    /// Naam van het account in EB MCP, zoals status hem noemt. Verplicht zodra er meer dan één account in EB MCP staat.
+    pub account: Option<String>,
+}
+
+/// How many mutaties `mutaties_met_regels` fetches in one call: each is a call to e-Boekhouden of its own, and the
+/// tool has to answer well within the minute an AI client waits.
+const MUTATIES_AT_ONCE: usize = 25;
+
+/// The mutatienummers a call asks for, each once and in the order given, or why the list is refused.
+fn mutatie_numbers(nrs: &[u64]) -> Result<Vec<u64>, String> {
+    let mut wanted: Vec<u64> = Vec::new();
+    for nr in nrs {
+        if !wanted.contains(nr) {
+            wanted.push(*nr);
+        }
+    }
+    if wanted.is_empty() {
+        return Err("Geef minstens één mutatienummer in nrs".into());
+    }
+    if wanted.len() > MUTATIES_AT_ONCE {
+        return Err(format!(
+            "Hoogstens {MUTATIES_AT_ONCE} mutaties per aanroep (dit zijn er {}); verdeel ze over meer aanroepen",
+            wanted.len()
+        ));
+    }
+    Ok(wanted)
+}
+
+/// Whether a failed read says the rest of a batch will fail too: nobody signed in, or EB MCP holds its calls back.
+fn stops_a_batch(error: &str) -> bool {
+    [
+        "Niet ingelogd",
+        "Te veel aanroepen",
+        "e-Boekhouden gaf net fouten",
+        "De sessie van",
+    ]
+    .iter()
+    .any(|start| error.starts_with(start))
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct ArchiefUploadenArgs {
     /// Volledig pad van het bestand op deze computer, bijvoorbeeld /Users/naam/Downloads/bon.pdf. Hoogstens 5 MB.
     pub pad: String,
@@ -853,10 +897,14 @@ pub struct UrenArgs {
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct ArchiefArgs {
-    /// Id van een map. Leeg: de lijst met mappen.
+    /// Id van een map (0 is de hoofdmap). Leeg: de lijst met mappen.
     pub map_id: Option<u64>,
-    /// Aantal bestanden, 1 tot 200 (standaard 50).
+    /// Hoogstens zoveel bestanden op deze pagina, 1 tot 200 (standaard 50). Een pagina stopt ook eerder als hij anders te groot wordt; volgende_offset zegt dan waar je verder gaat.
     pub limit: Option<u32>,
+    /// Hoeveel bestanden overslaan (standaard 0). Geef volgende_offset uit het vorige antwoord mee voor de volgende pagina.
+    pub offset: Option<u32>,
+    /// Alleen bestanden waarvan de naam deze tekst bevat (hoofdletters maken niet uit).
+    pub zoek: Option<String>,
     /// Naam van het account in EB MCP, zoals status hem noemt. Verplicht zodra er meer dan één account in EB MCP staat.
     pub account: Option<String>,
 }
@@ -1966,12 +2014,17 @@ impl EbMcp {
                     .log
                     .finish_mcp(run.id, Outcome::Ok, Some(&value), None);
                 if let Some(id) = proposal {
-                    self.state.approvals.finish_noted(
-                        id,
-                        Ok(&value),
-                        missed(&value["data"]).or_else(|| afschrift::missed(&value["data"])),
-                        now,
-                    );
+                    match outcome_unknown(&value["data"]) {
+                        Some(note) => self.state.approvals.finish_unknown(id, &value, note, now),
+                        None => self.state.approvals.finish_noted(
+                            id,
+                            Ok(&value),
+                            missed(&value["data"])
+                                .or_else(|| afschrift::missed(&value["data"]))
+                                .or_else(|| not_sent_to_bank(&value["data"])),
+                            now,
+                        ),
+                    }
                 }
                 CallToolResult::success(vec![ContentBlock::text(value.to_string())])
             }
@@ -2594,6 +2647,44 @@ fn missed(data: &Value) -> Option<String> {
     )
 }
 
+/// The words for the history when a tool answered that it does not know whether its change happened
+/// (`data.uitkomst` is `onbekend`): where the tool says the user should look (`voor_de_gebruiker`), or a plain
+/// line without it.
+fn outcome_unknown(data: &Value) -> Option<String> {
+    if data.get("uitkomst").and_then(Value::as_str) != Some("onbekend") {
+        return None;
+    }
+    Some(
+        data.get("voor_de_gebruiker")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .unwrap_or("Of dit in e-Boekhouden is uitgevoerd, is niet zeker. Kijk daar eerst voordat het opnieuw wordt geprobeerd.")
+            .to_owned(),
+    )
+}
+
+/// What did not come of a payment file that was made and should have gone to the bank (`naar_bank`): it was
+/// not sent, or nobody knows. The file itself stands, so the change is done with a note.
+fn not_sent_to_bank(data: &Value) -> Option<String> {
+    let bank = data.get("naar_bank")?;
+    let lead = match bank.get("uitkomst").and_then(Value::as_str)? {
+        "niet_verstuurd" => "Het betaalbestand is gemaakt, maar niet naar de bank gestuurd",
+        "onbekend" => {
+            "Het betaalbestand is gemaakt, maar of het naar de bank is gestuurd, is niet zeker"
+        }
+        _ => return None,
+    };
+    Some(
+        match bank.get("voor_de_gebruiker").and_then(Value::as_str) {
+            Some(look) if !look.trim().is_empty() => format!("{lead}. {}", look.trim()),
+            _ => format!(
+                "{lead}. Bied het bestand uit je map zelf bij de bank aan; het hoeft niet opnieuw gemaakt te worden."
+            ),
+        },
+    )
+}
+
 /// Saves `bytes` as `dir/name`, or `dir/name (2).pdf` and on while that name is taken. The file is created new:
 /// an existing file is never overwritten and a symlink with that name is never followed.
 fn write_new(
@@ -2659,6 +2750,136 @@ fn bijlagen(grid: Value) -> Value {
         }
     }
     grid
+}
+
+/// Files on one page of `digitaal_archief` when the client gives no limit.
+const ARCHIEF_LIMIT: u32 = 50;
+/// About this many characters of files fit on one page of `digitaal_archief`, so the whole answer stays under
+/// about 20,000 characters (an AI client cuts off at 25,000 tokens).
+const ARCHIEF_TEKENS: usize = 16_000;
+/// At most this many subfolders in one answer of `digitaal_archief`.
+const ARCHIEF_MAPPEN: usize = 100;
+
+/// The rows of a folder answer, or an error for an answer in another shape.
+fn archief_rijen(list: Value, path: &str) -> Result<Vec<Value>, String> {
+    match list {
+        Value::Array(rows) => Ok(rows),
+        Value::Null => Ok(Vec::new()),
+        _ => Err(format!(
+            "e-Boekhouden gaf {path} in een onbekende vorm terug"
+        )),
+    }
+}
+
+fn verwijderd(row: &Value) -> bool {
+    row.get("isDeleted").and_then(Value::as_bool) == Some(true)
+}
+
+/// A timestamp to the second: `2026-11-03T12:05:13.067` becomes `2026-11-03T12:05:13`.
+fn tot_de_seconde(value: Option<&Value>) -> Value {
+    match value.and_then(Value::as_str) {
+        Some(text) => Value::String(text.split('.').next().unwrap_or(text).to_owned()),
+        None => value.cloned().unwrap_or(Value::Null),
+    }
+}
+
+/// `folder/directory` as `digitaal_archief` gives it: every folder that is not in the prullenbak, with id, naam
+/// and parent (0 is the hoofdmap).
+fn archief_mappen(list: Value) -> Result<Value, String> {
+    let rows = archief_rijen(list, "folder/directory")?;
+    Ok(Value::Array(
+        rows.iter()
+            .filter(|row| !verwijderd(row))
+            .map(|row| json!({ "id": row.get("id"), "naam": row.get("naam"), "parent": row.get("parentId") }))
+            .collect(),
+    ))
+}
+
+/// One page of `folder/{id}/filelist`, which e-Boekhouden gives whole and oldest first: the subfolders apart,
+/// then the files newest first, filtered on `zoek`, from `offset` on, at most `limit` and at most about
+/// `ARCHIEF_TEKENS` characters (always at least one file when there is one). Files and folders in the
+/// prullenbak are left out, and per file only what says something: the scan timestamps, isDeleted, parentId
+/// (the folder asked for) and soort are dropped.
+fn archief_pagina(
+    list: Value,
+    offset: u32,
+    limit: u32,
+    zoek: Option<&str>,
+) -> Result<Value, String> {
+    let rows = archief_rijen(list, "de map")?;
+    let (folders, files): (Vec<&Value>, Vec<&Value>) = rows
+        .iter()
+        .filter(|row| !verwijderd(row))
+        .partition(|row| row.get("soort").and_then(Value::as_str) == Some("D"));
+    let mappen: Vec<Value> = folders
+        .iter()
+        .take(ARCHIEF_MAPPEN)
+        .map(|row| json!({ "id": row.get("id"), "naam": row.get("naam") }))
+        .collect();
+    let zoek = zoek
+        .map(str::trim)
+        .filter(|z| !z.is_empty())
+        .map(str::to_lowercase);
+    let mut files: Vec<&Value> = files
+        .into_iter()
+        .filter(|row| match &zoek {
+            Some(zoek) => row
+                .get("naam")
+                .and_then(Value::as_str)
+                .is_some_and(|naam| naam.to_lowercase().contains(zoek)),
+            None => true,
+        })
+        .collect();
+    // Newest first: the timestamps are ISO, so their text sorts as time does; the id breaks a tie.
+    let key = |row: &Value| {
+        (
+            row.get("datum")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            row.get("id").and_then(Value::as_u64).unwrap_or_default(),
+        )
+    };
+    files.sort_by_key(|row| std::cmp::Reverse(key(row)));
+    let totaal = files.len();
+    let start = (offset as usize).min(totaal);
+    let mut page = Vec::new();
+    let mut tekens = 0;
+    for row in files.iter().skip(start).take(limit as usize) {
+        let mut file = json!({
+            "id": row.get("id"),
+            "naam": row.get("naam"),
+            "datum": tot_de_seconde(row.get("datum")),
+            "grootte": row.get("size"),
+            "gekoppeld": row.get("koppelCount"),
+        });
+        if let Some(status) = row
+            .get("menHStatus")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            file["status"] = json!(status.trim());
+        }
+        let size = file.to_string().len() + 1;
+        if !page.is_empty() && tekens + size > ARCHIEF_TEKENS {
+            break;
+        }
+        tekens += size;
+        page.push(file);
+    }
+    let next = start + page.len();
+    let mut answer = json!({
+        "mappen": mappen,
+        "totaal": totaal,
+        "offset": start,
+        "aantal": page.len(),
+        "volgende_offset": (next < totaal).then_some(next),
+        "data": page,
+    });
+    if folders.len() > ARCHIEF_MAPPEN {
+        answer["mappen_totaal"] = json!(folders.len());
+    }
+    Ok(answer)
 }
 
 /// A name that is safe as one file or folder name on macOS and Windows: no folder separators, no characters
@@ -2907,7 +3128,7 @@ fn withdrawal_reason(client: &str, reason: Option<&str>) -> String {
 }
 
 /// What the states of `akkoord_status` mean, for the AI client.
-const STATUS_WORDS: &str = "wacht: de gebruiker heeft nog niet geantwoord; bezig: goedgekeurd en de wijziging loopt; uitgevoerd: gedaan, resultaat geeft het antwoord van de tool; mislukt: goedgekeurd maar e-Boekhouden of EB MCP gaf een fout, zie fout; geweigerd: de gebruiker weigerde, of het account ging uit of werd alleen-lezen, er is niets gewijzigd; vervallen: EB MCP startte opnieuw of de inloggegevens van het account veranderden voor er een antwoord was, er is niets gewijzigd. ingetrokken: een AI-client trok het voorstel zelf in met akkoord_intrekken voordat de gebruiker antwoordde, er is niets gewijzigd. teruggestuurd: de gebruiker stuurde het voorstel terug met een opmerking (opmerking_van_de_gebruiker), er is niets gewijzigd; pas het voorstel aan en doe de aanroep opnieuw.";
+const STATUS_WORDS: &str = "wacht: de gebruiker heeft nog niet geantwoord; bezig: goedgekeurd en de wijziging loopt; uitgevoerd: gedaan, resultaat geeft het antwoord van de tool; mislukt: goedgekeurd maar e-Boekhouden of EB MCP gaf een fout, zie fout; onbekend: goedgekeurd en naar e-Boekhouden gestuurd, maar of het is uitgevoerd is niet zeker, resultaat geeft het antwoord van de tool en let_op zegt waar eerst gekeken moet worden; probeer het niet opnieuw voordat dat is gedaan; geweigerd: de gebruiker weigerde, of het account ging uit of werd alleen-lezen, er is niets gewijzigd; vervallen: EB MCP startte opnieuw of de inloggegevens van het account veranderden voor er een antwoord was, er is niets gewijzigd. ingetrokken: een AI-client trok het voorstel zelf in met akkoord_intrekken voordat de gebruiker antwoordde, er is niets gewijzigd. teruggestuurd: de gebruiker stuurde het voorstel terug met een opmerking (opmerking_van_de_gebruiker), er is niets gewijzigd; pas het voorstel aan en doe de aanroep opnieuw.";
 
 /// How many tools the server offers, counted on its tool router.
 pub fn tool_count() -> usize {
@@ -3035,7 +3256,7 @@ impl EbMcp {
             "let_op": if self.state.session_count() == 0 {
                 "Nog niemand ingelogd. Log een account in met de tool inloggen, of vraag de gebruiker in te loggen via EB MCP in de menubalk."
             } else if can_write {
-                "Per account staat bij rechten wat er mag, per soort wijziging: boeken_en_wijzigen (toevoegen en wijzigen), verwijderen, versturen (mail, Peppol, het incassobestand, een bericht of opdracht aan de accountant) en ingrijpend (crediteren, in bulk factureren of boeken, afboeken, de beginbalans, bedrijfsgegevens, een btw-aangifte verwerken). Elk staat op uit (de tool weigert), met akkoord (de gebruiker keurt elke wijziging goed in EB MCP) of zonder akkoord; versturen en ingrijpend gaan nooit zonder akkoord. Een wijziging die op akkoord wacht geeft status wacht en een voorstel_id terug, en akkoord_status geeft later de uitkomst; heeft de gebruiker wachten in de aanroep aangezet, dan blijft de aanroep eerst open tot hij beslist (hooguit een paar minuten). wacht_op_akkoord zegt hoe het nu staat."
+                "Per account staat bij rechten wat er mag, per soort wijziging: boeken_en_wijzigen (toevoegen en wijzigen), verwijderen, versturen (mail, Peppol, het incassobestand, een betaalbestand, een bericht of opdracht aan de accountant) en ingrijpend (crediteren, in bulk factureren of boeken, afboeken, open posten verrekenen, de beginbalans, bedrijfsgegevens, een btw-aangifte verwerken). Elk staat op uit (de tool weigert), met akkoord (de gebruiker keurt elke wijziging goed in EB MCP) of zonder akkoord; versturen en ingrijpend gaan nooit zonder akkoord. Een wijziging die op akkoord wacht geeft status wacht en een voorstel_id terug, en akkoord_status geeft later de uitkomst; heeft de gebruiker wachten in de aanroep aangezet, dan blijft de aanroep eerst open tot hij beslist (hooguit een paar minuten). wacht_op_akkoord zegt hoe het nu staat."
             } else {
                 "Alleen lezen: schrijven staat voor elk account uit. De gebruiker kan het per account aanzetten in EB MCP onder Accounts."
             },
@@ -3046,7 +3267,7 @@ impl EbMcp {
     }
 
     #[tool(
-        description = "Hoe het staat met wijzigingen die op het akkoord van de gebruiker in EB MCP wachten of wachtten. Met voorstel_id (uit het antwoord van een tool die iets wijzigt): dat ene voorstel met zijn status, wat er gevraagd is en, zodra het is uitgevoerd, het resultaat of de fout. Zonder voorstel_id: alle voorstellen van de laatste 24 uur met hun status, ook wijzigingen die zonder akkoord zijn doorgevoerd. Statussen: wacht, bezig, uitgevoerd, mislukt, geweigerd, vervallen, ingetrokken, teruggestuurd (de gebruiker stuurde het terug met een opmerking). Leest alleen; vraag niet telkens opnieuw als de status wacht is, de gebruiker beslist in zijn eigen tempo.",
+        description = "Hoe het staat met wijzigingen die op het akkoord van de gebruiker in EB MCP wachten of wachtten. Met voorstel_id (uit het antwoord van een tool die iets wijzigt): dat ene voorstel met zijn status, wat er gevraagd is en, zodra het is uitgevoerd, het resultaat of de fout. Zonder voorstel_id: alle voorstellen van de laatste 24 uur met hun status, ook wijzigingen die zonder akkoord zijn doorgevoerd. Statussen: wacht, bezig, uitgevoerd, mislukt, onbekend (naar e-Boekhouden gestuurd, maar of het is uitgevoerd is niet zeker: kijk eerst voordat je het opnieuw probeert), geweigerd, vervallen, ingetrokken, teruggestuurd (de gebruiker stuurde het terug met een opmerking). Leest alleen; vraag niet telkens opnieuw als de status wacht is, de gebruiker beslist in zijn eigen tempo.",
         annotations(
             title = "Akkoord status",
             read_only_hint = true,
@@ -3135,6 +3356,8 @@ impl EbMcp {
                 match status {
                     approvals::Status::Running | approvals::Status::Done =>
                         "De gebruiker heeft het goedgekeurd; is de wijziging fout, herstel haar dan met een nieuwe wijziging.",
+                    approvals::Status::Unknown =>
+                        "De gebruiker heeft het goedgekeurd en of het is uitgevoerd, is niet zeker: kijk eerst in e-Boekhouden.",
                     _ => "Er is niets gewijzigd in e-Boekhouden.",
                 }
             )),
@@ -3322,7 +3545,7 @@ impl EbMcp {
     }
 
     #[tool(
-        description = "Open posten: facturen die nog betaald moeten worden, van debiteuren of crediteuren.",
+        description = "Open posten: facturen die nog betaald moeten worden, van debiteuren of crediteuren. Per post onder meer mutFactuur, mutNr, relatieId, sBedrag (factuurbedrag), sBetaald en teOntvangen (wat nog open staat, ook bij crediteuren). lastBeDatum is de datum waarop er voor deze factuur een betaalopdracht in een betaalbestand is gezet (leeg als dat nog niet is gebeurd): zo zie je welke facturen al in een batch zaten.",
         annotations(title = "Open posten", read_only_hint = true)
     )]
     async fn open_posten(
@@ -3574,7 +3797,7 @@ impl EbMcp {
     }
 
     #[tool(
-        description = "Het digitaal archief: zonder map_id de mappen, met map_id de bestanden in die map.",
+        description = "Het digitaal archief. Zonder map_id: alle mappen (id, naam, parent; 0 is de hoofdmap). Met map_id: de submappen van die map (mappen) en één pagina van zijn bestanden (data), nieuwste eerst, per bestand id, naam, datum, grootte in bytes, gekoppeld (aan hoeveel mutaties of andere dingen) en status (bijvoorbeeld het mutatienummer waaronder hij is ingevoerd). Bladeren: limit (standaard 50, hoogstens 200) en offset. Het antwoord geeft totaal (bestanden in de map, na zoek), offset, aantal en volgende_offset: geef die als offset mee voor de volgende pagina; ontbreekt hij, dan is dit de laatste pagina. Een pagina stopt ook eerder dan limit als het antwoord anders te groot wordt. Zoek op een deel van de bestandsnaam met zoek. Bestanden in de prullenbak staan er niet in. Haal een bestand op met bijlage_downloaden.",
         annotations(title = "Digitaal archief", read_only_hint = true)
     )]
     async fn digitaal_archief(
@@ -3582,32 +3805,33 @@ impl EbMcp {
         Parameters(args): Parameters<ArchiefArgs>,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        match args.map_id {
-            None => {
-                self.simple(
-                    &context,
-                    "digitaal_archief",
-                    &args,
-                    args.account.as_deref(),
-                    "folder/directory",
-                    Ok(vec![]),
-                )
+        let run = match self.begin(&context, "digitaal_archief", &args, args.account.as_deref()) {
+            Ok(run) => run,
+            Err(answer) => return Ok(answer),
+        };
+        let Some(id) = args.map_id else {
+            const PATH: &str = "folder/directory";
+            let result = self
+                .fetch(&run, PATH, Vec::new())
                 .await
-            }
-            Some(id) => {
-                let path = format!("folder/{id}/filelist");
-                let query = grid(args.limit, None);
-                self.simple(
-                    &context,
-                    "digitaal_archief",
-                    &args,
-                    args.account.as_deref(),
-                    &path,
-                    query,
-                )
-                .await
-            }
+                .and_then(archief_mappen);
+            return Ok(self.end(run, PATH, result));
+        };
+        let limit = args.limit.unwrap_or(ARCHIEF_LIMIT);
+        if limit == 0 || limit > MAX_ROWS {
+            return Ok(self.refuse(run, format!("limit moet tussen 1 en {MAX_ROWS} liggen")));
         }
+        let path = format!("folder/{id}/filelist");
+        // e-Boekhouden ignores offset and limit here and always gives the whole folder (seen on 2026-11-28: 926
+        // rows, about 200,000 characters, with limit 5), so EB MCP pages itself. The query is the one that always worked.
+        let query = match grid(Some(MAX_ROWS), None) {
+            Ok(query) => query,
+            Err(message) => return Ok(self.refuse(run, message)),
+        };
+        let result = self.fetch(&run, &path, query).await.and_then(|list| {
+            archief_pagina(list, args.offset.unwrap_or(0), limit, args.zoek.as_deref())
+        });
+        Ok(self.end(run, &path, result))
     }
 
     #[tool(
@@ -3717,6 +3941,65 @@ impl EbMcp {
             Ok(Vec::new()),
         )
         .await
+    }
+
+    #[tool(
+        description = "Meerdere mutaties met al hun regels in één aanroep, op mutatienummer (nrs, hoogstens 25): voor een controle van veel mutaties, in plaats van per mutatie de tool mutatie. Het antwoord heeft per nummer de mutatie zoals mutatie hem geeft (mutaties), en apart de nummers die niet zijn opgehaald met de reden (niet_opgehaald). Is er niemand ingelogd of houdt EB MCP de aanroepen tegen, dan stopt de tool en staan de rest van de nummers bij niet_opgehaald: vraag die later opnieuw.",
+        annotations(title = "Mutaties met regels", read_only_hint = true)
+    )]
+    async fn mutaties_met_regels(
+        &self,
+        Parameters(args): Parameters<MutatiesMetRegelsArgs>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let run = match self.begin(
+            &context,
+            "mutaties_met_regels",
+            &args,
+            args.account.as_deref(),
+        ) {
+            Ok(run) => run,
+            Err(answer) => return Ok(answer),
+        };
+        let wanted = match mutatie_numbers(&args.nrs) {
+            Ok(wanted) => wanted,
+            Err(message) => return Ok(self.fail(run, message)),
+        };
+        let mut found = Vec::new();
+        let mut missed = Vec::new();
+        let mut stopped: Option<String> = None;
+        for nr in &wanted {
+            if let Some(reason) = &stopped {
+                missed.push(json!({"nr": nr, "reden": reason}));
+                continue;
+            }
+            match self
+                .fetch(&run, &format!("mutatie/nr/{nr}/model"), Vec::new())
+                .await
+            {
+                Ok(mutatie) => found.push(json!({"nr": nr, "mutatie": mutatie})),
+                Err(error) => {
+                    if stops_a_batch(&error) {
+                        stopped = Some(error.clone());
+                    }
+                    missed.push(json!({"nr": nr, "reden": error}));
+                }
+            }
+        }
+        // Nothing at all came back and the reason holds for every number: that is an error, not an empty answer.
+        if found.is_empty()
+            && let Some(reason) = stopped
+        {
+            return Ok(self.fail(run, reason));
+        }
+        let value = json!({
+            "account": run.account.label,
+            "administratie": run.account.administration,
+            "rijen": found.len(),
+            "mutaties": found,
+            "niet_opgehaald": missed,
+        });
+        Ok(self.done(run, value))
     }
 
     #[tool(
@@ -5746,7 +6029,7 @@ impl ServerHandler for EbMcp {
                 "Leest de boekhouding in e-Boekhouden van de accounts die in EB MCP zijn ingelogd. \
                  Wijzigen (relaties, mutaties, bestanden, facturen, offertes, abonnementen, sjablonen, uren en projecten, producten, grootboekrekeningen en kostenplaatsen, importregels, vaste activa, de beginbalans, bedrijfsgegevens) en alles wat e-Boekhouden verlaat (facturen, offertes en aanmaningen mailen, Peppol, het incassobestand) kan alleen voor accounts waar de gebruiker dat heeft aangezet, per soort wijziging: boeken en wijzigen, verwijderen, versturen en ingrijpend; \
                  status zegt per account en per soort of die uit staat, met akkoord of zonder akkoord. Staat een soort uit, dan weigert de tool en zegt hij welke. Met akkoord toont EB MCP elke wijziging eerst aan de gebruiker; \
-                 alles wat mail of een bestand de deur uit doet, crediteren, in bulk factureren of boeken, afboeken, bedrijfsgegevens en het verwerken van een btw-aangifte vragen altijd akkoord, en verwijderen ook tenzij de gebruiker dat anders heeft gezet. Zo'n tool antwoordt \
+                 alles wat mail of een bestand de deur uit doet, crediteren, in bulk factureren of boeken, afboeken, open posten verrekenen, bedrijfsgegevens en het verwerken van een btw-aangifte vragen altijd akkoord, en verwijderen ook tenzij de gebruiker dat anders heeft gezet. Zo'n tool antwoordt \
                  met status wacht en een voorstel_id, en EB MCP voert de wijziging zelf uit zodra de gebruiker goedkeurt. \
                  Heeft de gebruiker wachten in de aanroep aangezet (status zegt het bij wacht_op_akkoord), dan blijft de aanroep eerst open tot de gebruiker in EB MCP beslist (hooguit een paar minuten) en geeft hij dan de uitkomst zelf: uitgevoerd met het resultaat, of geweigerd; pas als de gebruiker in die tijd niet beslist, komt status wacht. \
                  Doe de aanroep dan niet opnieuw, en ook niet als je client hem afbrak: de wijziging wacht al. \
@@ -6008,10 +6291,27 @@ mod tests {
     }
 
     #[test]
+    fn a_batch_of_mutaties_takes_each_number_once_and_at_most_twenty_five() {
+        assert_eq!(mutatie_numbers(&[7, 3, 7, 9]).unwrap(), vec![7, 3, 9]);
+        assert!(mutatie_numbers(&[]).unwrap_err().contains("minstens één"));
+        let many: Vec<u64> = (1..=26).collect();
+        assert!(mutatie_numbers(&many).unwrap_err().contains("Hoogstens 25"));
+        assert_eq!(mutatie_numbers(&many[..25]).unwrap().len(), 25);
+        // What ends a batch early, and what only concerns one number.
+        assert!(stops_a_batch(
+            "Niet ingelogd bij Studio Noord. Log in met de tool inloggen"
+        ));
+        assert!(stops_a_batch("Te veel aanroepen tegelijk voor dit account"));
+        assert!(!stops_a_batch(
+            "e-Boekhouden gaf niets terug op mutatie/nr/9/model"
+        ));
+    }
+
+    #[test]
     fn counts_its_tools_on_the_router() {
         // The tools of this file, plus what each part names in its own module.
         let [reads, writes, _] = part_tools();
-        assert_eq!(tool_count(), 60 + reads.len() + writes.len());
+        assert_eq!(tool_count(), 61 + reads.len() + writes.len());
     }
 
     #[test]
@@ -6158,6 +6458,45 @@ mod tests {
                 .contains("leeg")
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_history_hears_an_unknown_outcome_and_a_file_that_did_not_reach_the_bank() {
+        // Only the word onbekend counts, and the tool's line for the user goes first.
+        assert_eq!(outcome_unknown(&json!({"uitkomst": "verrekend"})), None);
+        assert_eq!(outcome_unknown(&json!({"mutNr": 4})), None);
+        assert_eq!(
+            outcome_unknown(&json!({"uitkomst": "onbekend", "let_op": "voor de client", "voor_de_gebruiker": " Kijk bij de open posten. "})).as_deref(),
+            Some("Kijk bij de open posten.")
+        );
+        assert!(
+            outcome_unknown(&json!({"uitkomst": "onbekend"}))
+                .unwrap()
+                .contains("niet zeker")
+        );
+        // A made file whose sending failed or is unknown is done, with a note.
+        assert_eq!(not_sent_to_bank(&json!({"uitkomst": "gemaakt"})), None);
+        assert_eq!(
+            not_sent_to_bank(
+                &json!({"uitkomst": "gemaakt", "naar_bank": {"uitkomst": "verstuurd"}})
+            ),
+            None
+        );
+        let not_sent = not_sent_to_bank(
+            &json!({"naar_bank": {"uitkomst": "niet_verstuurd", "let_op": "voor de client"}}),
+        )
+        .unwrap();
+        assert!(
+            not_sent.starts_with("Het betaalbestand is gemaakt, maar niet naar de bank gestuurd.")
+                && not_sent.contains("zelf bij de bank")
+                && !not_sent.contains("voor de client"),
+            "{not_sent}"
+        );
+        let unknown = not_sent_to_bank(&json!({"naar_bank": {"uitkomst": "onbekend", "voor_de_gebruiker": "Kijk in Mijn ING Zakelijk."}})).unwrap();
+        assert!(
+            unknown.contains("niet zeker") && unknown.ends_with("Kijk in Mijn ING Zakelijk."),
+            "{unknown}"
+        );
     }
 
     #[test]
@@ -6391,6 +6730,124 @@ mod tests {
         assert_eq!(
             bijlagen_dir(downloads, Some(" "), ".."),
             downloads.join("EB MCP").join("administratie")
+        );
+    }
+
+    /// A folder as `folder/{id}/filelist` gives it: `folders` subfolders and `files` files, oldest first, with the
+    /// scan fields and long names the real archive has (seen on 2026-11-28).
+    fn filelist(folders: u64, files: u64) -> Value {
+        let mut rows: Vec<Value> = (0..folders)
+            .map(|i| json!({"datum": "2024-04-08T07:07:09.737", "id": 100 + i, "isDeleted": false, "koppelCount": 0, "naam": format!("Map {i}"), "parentId": 7, "soort": "D"}))
+            .collect();
+        rows.extend((0..files).map(|i| {
+            json!({
+                "dateDone": "2026-11-03T12:05:25.863", "dateRequested": "2026-11-03T12:05:16.067",
+                "datum": format!("2026-{:02}-{:02}T12:05:13.{:03}", 1 + i / 28 % 12, 1 + i % 28, i % 1000),
+                "id": 90_000_000 + i, "isDeleted": false, "koppelCount": 1,
+                "menHStatus": format!("Ingevoerd als mutatie nr: {}.", 10_000 + i),
+                "naam": format!("2026-07-21-Anthropic-eur18,00-kaart5092-Invoice-AIXQBRZM-{i:04}.pdf"),
+                "parentId": 7, "size": 31_000 + i, "soort": "F"
+            })
+        }));
+        Value::Array(rows)
+    }
+
+    #[test]
+    fn an_archive_page_is_small_compact_and_newest_first() {
+        let page = archief_pagina(filelist(3, 300), 0, 5, None).unwrap();
+        assert_eq!(page["totaal"], 300);
+        assert_eq!(page["aantal"], 5);
+        assert_eq!(page["offset"], 0);
+        assert_eq!(page["volgende_offset"], 5);
+        assert_eq!(page["mappen"].as_array().unwrap().len(), 3);
+        assert_eq!(page["mappen"][0], json!({"id": 100, "naam": "Map 0"}));
+        let files = page["data"].as_array().unwrap();
+        assert_eq!(files.len(), 5);
+        // Newest first, cut to the second, only the fields that say something.
+        let first = files[0].as_object().unwrap();
+        let mut keys: Vec<&str> = first.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            ["datum", "gekoppeld", "grootte", "id", "naam", "status"]
+        );
+        assert!(!first["datum"].as_str().unwrap().contains('.'));
+        let dates: Vec<&str> = files.iter().map(|f| f["datum"].as_str().unwrap()).collect();
+        assert!(dates.windows(2).all(|w| w[0] >= w[1]), "{dates:?}");
+    }
+
+    #[test]
+    fn archive_pages_follow_each_other_without_gaps() {
+        let mut seen = Vec::new();
+        let mut offset = 0;
+        loop {
+            let page = archief_pagina(filelist(0, 120), offset, 50, None).unwrap();
+            seen.extend(
+                page["data"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|f| f["id"].as_u64().unwrap()),
+            );
+            match page["volgende_offset"].as_u64() {
+                Some(next) => offset = next as u32,
+                None => break,
+            }
+        }
+        assert_eq!(seen.len(), 120);
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), 120);
+        // Past the end: an empty page, no next one.
+        let page = archief_pagina(filelist(0, 120), 500, 50, None).unwrap();
+        assert_eq!(page["aantal"], 0);
+        assert_eq!(page["offset"], 120);
+        assert!(page["volgende_offset"].is_null());
+    }
+
+    #[test]
+    fn a_full_archive_page_stays_under_twenty_thousand_characters() {
+        let page = archief_pagina(filelist(9, 926), 0, MAX_ROWS, None).unwrap();
+        // The answer as the client gets it, with the envelope `end` puts around it.
+        let answer = json!({"account": "eboekhouden.nl - Vitrion B.V.", "administratie": "Vitrion B.V.", "bron": "folder/25253583/filelist", "rijen": page["aantal"], "data": page});
+        let chars = answer.to_string().chars().count();
+        assert!(chars < 20_000, "{chars}");
+        let aantal = page["aantal"].as_u64().unwrap();
+        assert!(aantal > 50 && aantal < 200, "{aantal}");
+        assert_eq!(page["volgende_offset"], aantal);
+    }
+
+    #[test]
+    fn an_archive_page_leaves_out_the_prullenbak_and_filters_on_name() {
+        let mut list = filelist(1, 4);
+        list[1]["isDeleted"] = json!(true);
+        list[0]["isDeleted"] = json!(true);
+        list[2]["naam"] = json!("Hetzner_2026-11-27.PDF");
+        let page = archief_pagina(list.clone(), 0, 50, None).unwrap();
+        assert_eq!(page["totaal"], 3);
+        assert_eq!(page["mappen"], json!([]));
+        let page = archief_pagina(list, 0, 50, Some(" hetzner ")).unwrap();
+        assert_eq!(page["totaal"], 1);
+        assert_eq!(page["data"][0]["naam"], "Hetzner_2026-11-27.PDF");
+        // A file without menHStatus has no status, and an empty folder is an empty page.
+        let mut list = filelist(0, 1);
+        list[0].as_object_mut().unwrap().remove("menHStatus");
+        let page = archief_pagina(list, 0, 50, None).unwrap();
+        assert!(page["data"][0].get("status").is_none());
+        assert_eq!(archief_pagina(json!([]), 0, 50, None).unwrap()["totaal"], 0);
+        assert!(archief_pagina(json!({"x": 1}), 0, 50, None).is_err());
+    }
+
+    #[test]
+    fn the_folder_list_leaves_out_the_prullenbak() {
+        let list = json!([
+            {"id": 1, "isDeleted": false, "naam": "Verwerkt", "parentId": 0},
+            {"id": 2, "isDeleted": true, "naam": "TODO", "parentId": 0},
+            {"id": 3, "isDeleted": false, "naam": "2024", "parentId": 1}
+        ]);
+        assert_eq!(
+            archief_mappen(list).unwrap(),
+            json!([{"id": 1, "naam": "Verwerkt", "parent": 0}, {"id": 3, "naam": "2024", "parent": 1}])
         );
     }
 

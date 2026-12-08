@@ -274,6 +274,9 @@ pub enum Status {
     Running,
     Done,
     Failed,
+    /// It went to e-Boekhouden and nobody knows whether it happened: no answer came, or one that does not say.
+    /// Neither done nor failed, so the user looks before anyone tries again. `Record::note` says what to look at.
+    Unknown,
     Refused,
     Lapsed,
     /// Taken back by an AI client while it waited. Nothing went to e-Boekhouden.
@@ -295,6 +298,7 @@ impl Status {
             Status::Running => "bezig",
             Status::Done => "uitgevoerd",
             Status::Failed => "mislukt",
+            Status::Unknown => "onbekend",
             Status::Refused => "geweigerd",
             Status::Lapsed => "vervallen",
             Status::Withdrawn => "ingetrokken",
@@ -870,6 +874,24 @@ impl Approvals {
         self.changed();
     }
 
+    /// The end of a change whose outcome is not known (`Status::Unknown`): the tool's answer is kept, and `note`
+    /// says what to look at before anyone tries again. Only a running record takes it.
+    pub fn finish_unknown(&self, id: u64, result: &Value, note: String, now: u64) {
+        let mut inner = self.lock();
+        let Some(detail) = inner.record_mut(id) else {
+            return;
+        };
+        if detail.record.status != Status::Running {
+            return;
+        }
+        detail.record.status = Status::Unknown;
+        detail.record.note = Some(note);
+        detail.result = Some(kept(result));
+        detail.finished_at = Some(now);
+        drop(inner);
+        self.changed();
+    }
+
     /// The waiting proposal that asks the very same as a new call would: the same tool with the same arguments
     /// for the same account. A client that gave up on a call that waited in it (Wacht op akkoord in de aanroep)
     /// has no voorstel_id and may send the call again; that would put the same change in the queue twice.
@@ -1020,6 +1042,7 @@ impl Approvals {
                 }
                 Status::Done
                 | Status::Failed
+                | Status::Unknown
                 | Status::Refused
                 | Status::Lapsed
                 | Status::Withdrawn
@@ -1302,6 +1325,44 @@ mod tests {
         assert_eq!(
             approvals.get(second.id).unwrap().record.status,
             Status::Refused
+        );
+        approvals.finish_unknown(second.id, &json!({}), "kijk eerst".into(), 22);
+        assert_eq!(
+            approvals.get(second.id).unwrap().record.status,
+            Status::Refused
+        );
+    }
+
+    #[tokio::test]
+    async fn a_change_nobody_knows_the_outcome_of_is_neither_done_nor_failed() {
+        let approvals = Approvals::default();
+        let (proposal, _answer) = approvals.ask(ask(Uuid::new_v4(), "A"), technical(), 1);
+        assert_eq!(
+            approvals.decide_all(&[proposal.id], true, 10).decided,
+            vec![proposal.id]
+        );
+        let result = json!({"data": {"uitkomst": "onbekend"}});
+        approvals.finish_unknown(proposal.id, &result, "Kijk bij de open posten.".into(), 20);
+        let detail = approvals.get(proposal.id).unwrap();
+        assert_eq!(detail.record.status, Status::Unknown);
+        assert_eq!(detail.record.status.dutch(), "onbekend");
+        assert!(!detail.record.status.open());
+        assert_eq!(
+            detail.record.note.as_deref(),
+            Some("Kijk bij de open posten.")
+        );
+        assert_eq!(detail.record.error, None);
+        assert_eq!(detail.result, Some(result));
+        assert_eq!(detail.finished_at, Some(20));
+        assert_eq!(
+            serde_json::to_value(detail.record.status).unwrap(),
+            json!("unknown")
+        );
+        // It is over: a later report does not turn it into done.
+        approvals.finish(proposal.id, Ok(&json!({})), 30);
+        assert_eq!(
+            approvals.get(proposal.id).unwrap().record.status,
+            Status::Unknown
         );
     }
 

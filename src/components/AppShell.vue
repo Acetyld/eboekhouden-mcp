@@ -464,18 +464,16 @@ onBeforeUnmount(() => {
   background: var(--accent); color: #fff; font-size: 11px; font-weight: 600; line-height: 18px; text-align: center;
   font-variant-numeric: tabular-nums; flex: none;
 }
-/* macOS 26 with native glass (lib/glass.ts): macOS draws the card's glass under the page, so the card itself is clear
-   and the shell leaves the window's own opaque background around it. The content and the toolbar paint an opaque
-   background of their own, from 10 right of the card as on a macOS 26 window; collapsed, from the window's edge. */
+/* macOS 26 with native glass (lib/glass.ts): macOS draws the card's glass under the page, so the card needs no CSS
+   glass. The page paints no background at all: the window's own is white (glass.rs, --window-solid), so the card
+   floats over it and no edge shows between the strip around the card and the page beside it. */
 .shell.native-glass { background: transparent; }
-.shell.native-glass .sidebar { background: none; box-shadow: none; -webkit-backdrop-filter: none; backdrop-filter: none; }
-.shell.native-glass .main { position: relative; isolation: isolate; }
-.shell.native-glass .main::before {
-  content: ''; position: absolute; top: 0; right: 0; bottom: 0; left: 10px; z-index: -1; background: var(--content-solid);
-  transition: left 220ms var(--ease);
+/* Glass over a white window looks white, so a faint tint makes the card read light grey, as the sidebar of System
+   Settings does. It keeps the part of its edge that lies outside it, a very soft one. */
+.shell.native-glass .sidebar {
+  background: var(--glass-side-tint); box-shadow: var(--glass-side-float); -webkit-backdrop-filter: none; backdrop-filter: none;
 }
-.shell.native-glass.collapsed .main::before { left: 0; }
 @media (prefers-reduced-motion: reduce) {
-  .sidebar, .shell.toggling .sidebar, .toolbar, .shell.native-glass .main::before { transition: none; }
+  .sidebar, .shell.toggling .sidebar, .toolbar { transition: none; }
 }
 </style>

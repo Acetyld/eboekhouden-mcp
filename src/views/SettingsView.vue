@@ -179,7 +179,7 @@ const appearances: { value: Appearance; label: string }[] = [
 .row + .row, .row + .hint { border-top: 0.5px solid var(--line-soft); }
 .text { flex: 1; display: flex; flex-direction: column; gap: 2px; }
 .text small { font-size: 11px; color: var(--muted); }
-.seg { display: inline-flex; padding: 2px; border-radius: 999px; background: var(--subtle); }
+.seg { display: inline-flex; padding: 2px; border-radius: 999px; background: var(--seg-track); }
 .seg button { height: 24px; padding: 0 12px; border: 0; border-radius: 999px; background: transparent; font-size: 12px; transition: background-color 180ms var(--ease), box-shadow 180ms var(--ease); }
 .seg button:hover { background: var(--hover); }
 .seg button.on { background: var(--seg-on); box-shadow: var(--seg-on-shadow); font-weight: 500; }
@@ -189,7 +189,8 @@ const appearances: { value: Appearance; label: string }[] = [
 .group + .section { margin-top: 22px; }
 .row.muted .text strong, .row.muted .select { opacity: 0.5; }
 .row .text strong, .row .select { transition: opacity 200ms var(--ease); }
-.switch { position: relative; width: 38px; height: 22px; flex: none; padding: 0; border: 0; border-radius: 999px; background: var(--subtle); box-shadow: inset 0 0 0 0.5px var(--line); transition: background-color 200ms var(--ease), filter 150ms ease; }
+/* Off, the switch is a groove like a track: one grey step below the card it lies on, without an edge. */
+.switch { position: relative; width: 38px; height: 22px; flex: none; padding: 0; border: 0; border-radius: 999px; background: var(--track); transition: background-color 200ms var(--ease), filter 150ms ease; }
 .switch span { position: absolute; top: 2px; left: 2px; width: 18px; height: 18px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25); transition: transform 200ms var(--ease); }
 .switch[aria-checked='true'] { background: var(--accent); }
 .switch[aria-checked='true'] span { transform: translateX(16px); }

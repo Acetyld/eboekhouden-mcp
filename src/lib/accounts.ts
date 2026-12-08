@@ -100,8 +100,8 @@ export const LEVEL_LABELS: Record<Level, string> = { off: 'Uit', ask: 'Met akkoo
 export const KINDS: { kind: Kind; label: string; hint: string; levels: Level[] }[] = [
   { kind: 'change', label: 'Boeken en wijzigen', hint: 'Mutaties, facturen, relaties en al het andere toevoegen of wijzigen. Is terug te draaien.', levels: ['off', 'ask', 'auto'] },
   { kind: 'delete', label: 'Verwijderen', hint: 'Wat weg is, komt niet terug.', levels: ['off', 'ask', 'auto'] },
-  { kind: 'send', label: 'Versturen', hint: 'Mail, Peppol, het incassobestand en berichten aan de accountant. Gaat nooit zonder akkoord.', levels: ['off', 'ask'] },
-  { kind: 'heavy', label: 'Ingrijpend', hint: 'Crediteren, in bulk factureren of boeken, afboeken, de beginbalans, bedrijfsgegevens en een btw-aangifte verwerken. Gaat nooit zonder akkoord.', levels: ['off', 'ask'] },
+  { kind: 'send', label: 'Versturen', hint: 'Mail, Peppol, het incasso- of betaalbestand en berichten aan de accountant. Gaat nooit zonder akkoord.', levels: ['off', 'ask'] },
+  { kind: 'heavy', label: 'Ingrijpend', hint: 'Crediteren, in bulk factureren of boeken, afboeken, open posten verrekenen, de beginbalans, bedrijfsgegevens en een btw-aangifte verwerken. Gaat nooit zonder akkoord.', levels: ['off', 'ask'] },
 ]
 
 const all = (level: Level): Rights => ({ change: level, delete: level, send: level, heavy: level })

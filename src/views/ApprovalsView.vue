@@ -364,6 +364,8 @@ function outcome(record: ApprovalRecord): { tone: 'ok' | 'warn' | 'bad' | 'info'
     // A change that left a part undone (a booking without its attachment) says what, so it does not pass for whole.
     case 'done': return record.note ? { tone: 'warn', text: record.note } : { tone: 'ok', text: 'Uitgevoerd in e-Boekhouden.' }
     case 'failed': return { tone: 'bad', text: `Mislukt: ${record.error ?? 'e-Boekhouden gaf geen reden.'}` }
+    // Neither done nor failed: the note says where to look first.
+    case 'unknown': return { tone: 'warn', text: record.note ?? 'Of dit in e-Boekhouden is uitgevoerd, is niet zeker. Kijk daar eerst voordat je het opnieuw laat proberen.' }
     // The reason says whether anything went out: a change that was cut off while it ran may be half done.
     case 'refused': return { tone: 'off', text: record.error ?? 'Geweigerd. Er is niets gewijzigd in e-Boekhouden.' }
     // The reason names the client and what it gave as its reason.
@@ -663,13 +665,13 @@ function outcome(record: ApprovalRecord): { tone: 'ok' | 'warn' | 'bad' | 'info'
 .bar { flex: none; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 2px 16px 10px; }
 .tools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .tools.bulk { margin-left: auto; }
-.tabs { display: inline-flex; align-self: flex-start; gap: 2px; padding: 2px; border-radius: 999px; background: var(--subtle); }
+.tabs { display: inline-flex; align-self: flex-start; gap: 2px; padding: 2px; border-radius: 999px; background: var(--seg-track); }
 .tab { height: 24px; padding: 0 11px; border: 0; border-radius: 999px; background: transparent; font-size: 12px; display: inline-flex; gap: 5px; align-items: center; transition: background-color 180ms var(--ease), box-shadow 180ms var(--ease); }
 .tab:hover { background: var(--hover); }
 .tab.on { background: var(--seg-on); box-shadow: var(--seg-on-shadow); font-weight: 500; }
 .tab:focus-visible { outline: none; box-shadow: 0 0 0 3px rgba(10, 132, 255, 0.42); }
 .count { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
-.search { box-sizing: border-box; width: 220px; height: 24px; padding: 0 10px; border: 0; border-radius: 8px; background: var(--field-bg); box-shadow: inset 0 0 0 0.5px var(--field); font-size: 12px; outline: none; -webkit-user-select: text; user-select: text; transition: box-shadow 150ms ease; }
+.search { box-sizing: border-box; width: 220px; height: 24px; padding: 0 10px; border: 0; border-radius: 8px; background: var(--search-bg); font-size: 12px; outline: none; -webkit-user-select: text; user-select: text; transition: box-shadow 150ms ease; }
 .search:focus { box-shadow: inset 0 0 0 1px var(--accent), 0 0 0 3.5px rgba(10, 132, 255, 0.42); }
 .pick { height: 24px; padding: 0 10px; border: 0; border-radius: 999px; background: var(--glass-bar); box-shadow: var(--glass-bar-edge); font-size: 12px; transition: background-color 150ms ease, color 150ms ease; }
 .pick.on { background: var(--info-soft); color: var(--info); box-shadow: inset 0 0 0 0.5px var(--accent); }

@@ -15,6 +15,7 @@ mod signin;
 mod state;
 mod statement;
 mod tools;
+mod tray;
 mod updates;
 mod write;
 
@@ -228,6 +229,63 @@ pub(crate) fn hide_unfocused_panel(app: &AppHandle) {
         && !panel.is_focused().unwrap_or(true)
     {
         let _ = panel.hide();
+    }
+}
+
+/// The user left the open panel (it lost the focus, or they clicked outside EB MCP): it hides, as a menu does. Not
+/// during a sign-in, which takes the focus itself; `hide_unfocused_panel` closes it when that sign-in ends. The moment
+/// is kept, so the tray click that caused it does not open the panel again (`PANEL_REOPEN_GUARD`).
+fn hide_left_panel(app: &AppHandle) {
+    let Some(panel) = app.get_webview_window(PANEL) else {
+        return;
+    };
+    if app
+        .try_state::<Arc<Signins>>()
+        .is_some_and(|signins| signins.any_running())
+        || !panel.is_visible().unwrap_or(false)
+    {
+        return;
+    }
+    let _ = panel.hide();
+    if let Some(hidden) = app.try_state::<PanelHidden>() {
+        *hidden.0.lock().unwrap() = Some(Instant::now());
+    }
+}
+
+/// Mouse clicks outside EB MCP, which macOS reports to an app that asks for them.
+#[cfg(target_os = "macos")]
+mod outside_clicks {
+    use std::ptr::NonNull;
+
+    use block2::RcBlock;
+    use objc2::msg_send;
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyClass, AnyObject};
+
+    /// `NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown | NSEventMaskOtherMouseDown`.
+    const MOUSE_DOWN: u64 = (1 << 1) | (1 << 3) | (1 << 25);
+
+    /// Calls `on_click`, on the main thread, for every mouse button pressed in another app, on the desktop or in the
+    /// menu bar, for as long as the app runs. Clicks in EB MCP's own windows and on its own menu-bar icon are not
+    /// reported: a global monitor only sees events meant for others. Mouse events need no permission from the user.
+    pub fn watch(on_click: impl Fn() + 'static) {
+        let Some(events) = AnyClass::get(c"NSEvent") else {
+            return;
+        };
+        let handler = RcBlock::new(move |_event: NonNull<AnyObject>| on_click());
+        // SAFETY: +addGlobalMonitorForEventsMatchingMask:handler: takes an NSEventMask (an unsigned 64-bit integer)
+        // and a block that gets the NSEvent and returns nothing; AppKit copies the block. It returns the monitor
+        // object, or nil.
+        let monitor: Option<Retained<AnyObject>> = unsafe {
+            msg_send![events, addGlobalMonitorForEventsMatchingMask: MOUSE_DOWN, handler: &*handler]
+        };
+        match monitor {
+            // Never removed: the panel can open at any moment until the app quits.
+            Some(monitor) => std::mem::forget(monitor),
+            None => log::warn!(
+                "no monitor for clicks outside EB MCP; the panel closes on focus loss only"
+            ),
+        }
     }
 }
 
@@ -676,36 +734,6 @@ async fn save_approvals(app_state: &Arc<AppState>) {
     }
 }
 
-/// The menu-bar icon's count of changes that wait for the user: the title next to the icon (macOS) and
-/// the tooltip. Nothing next to the icon when none wait.
-fn tray_badge(waiting: usize) -> (Option<String>, String) {
-    match waiting {
-        0 => (None, "EB MCP".to_owned()),
-        1 => (
-            Some("1".to_owned()),
-            "EB MCP: 1 wijziging wacht op je akkoord".to_owned(),
-        ),
-        n => (
-            Some(n.to_string()),
-            format!("EB MCP: {n} wijzigingen wachten op je akkoord"),
-        ),
-    }
-}
-
-const TRAY_ID: &str = "eb-mcp";
-
-fn update_tray(app: &AppHandle, waiting: usize) {
-    let Some(tray) = app.tray_by_id(TRAY_ID) else {
-        return;
-    };
-    let (title, tooltip) = tray_badge(waiting);
-    #[cfg(target_os = "macos")]
-    let _ = tray.set_title(title);
-    #[cfg(not(target_os = "macos"))]
-    let _ = title;
-    let _ = tray.set_tooltip(Some(tooltip));
-}
-
 /// The main window's page with the proposals (src/router.ts).
 const APPROVALS_ROUTE: &str = "/akkoord";
 
@@ -1026,6 +1054,18 @@ async fn prepare_update_restart(
 #[tauri::command]
 fn running_calls(app_state: Shared<'_, AppState>) -> usize {
     app_state.log.running()
+}
+
+/// The page knows whether an update waits for the user (updates.ts); the menu-bar icon shows it.
+#[tauri::command]
+fn tray_update_waiting(
+    waiting: bool,
+    state: Shared<'_, tray::UpdateWaiting>,
+    app_state: Shared<'_, AppState>,
+) {
+    state.set(waiting);
+    // Any event makes the icon read the state again.
+    let _ = app_state.events.send(state::AppEvent::SessionsChanged);
 }
 
 #[tauri::command]
@@ -1657,6 +1697,7 @@ pub fn run() {
             other_client_settings,
             prepare_update_restart,
             running_calls,
+            tray_update_waiting,
             startup_notice,
             updates::update_channel,
             updates::check_for_updates_natively,
@@ -1796,7 +1837,6 @@ pub fn run() {
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     };
                     if matches!(event, state::AppEvent::ApprovalsChanged) {
-                        update_tray(&handle, watching.approvals.count());
                         let _ = arrived.send(());
                         let saving = watching.clone();
                         tauri::async_runtime::spawn(async move { save_approvals(&saving).await });
@@ -1863,16 +1903,12 @@ pub fn run() {
                     ))),
                 }),
             };
+            let tray_server = server.clone();
             app.manage(server);
 
-            // macOS: a template image the menu bar colours itself. Windows has no template icons and the taskbar can be
-            // light or dark, so it gets the coloured app icon.
-            #[cfg(target_os = "macos")]
-            let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/tray@2x.png"))?;
-            #[cfg(not(target_os = "macos"))]
-            let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/32x32.png"))?;
-            TrayIconBuilder::with_id(TRAY_ID)
-                .icon(icon)
+            // macOS: a template image the menu bar colours itself, one per state of the app (tray.rs).
+            TrayIconBuilder::with_id(tray::TRAY_ID)
+                .icon(tray::first_icon()?)
                 .icon_as_template(cfg!(target_os = "macos"))
                 .tooltip("EB MCP")
                 .show_menu_on_left_click(false)
@@ -1889,26 +1925,40 @@ pub fn run() {
                 })
                 .build(app)?;
 
+            // The icon follows the state of the app from here on: who is signed in, a call that runs, what needs
+            // the user.
+            let update_waiting = Arc::new(tray::UpdateWaiting::default());
+            app.manage(update_waiting.clone());
+            let tray_state = app_state.clone();
+            tray::watch(app.handle().clone(), app_state.clone(), move || {
+                let sessions = tray_state.sessions();
+                tray::Facts {
+                    server_stopped: tray_server.error.lock().unwrap().is_some(),
+                    session_expired: sessions.iter().any(|s| s.expired),
+                    signing_in: tray_state.signins.any_running(),
+                    running_calls: tray_state.log.running(),
+                    update_waiting: update_waiting.get(),
+                    signed_in: sessions.iter().filter(|s| !s.expired).count(),
+                }
+            });
+
             // The panel closes when it loses the focus, like a menu. Not during a sign-in: Touch ID
             // and 1Password's prompt take the focus, and the panel shows how the sign-in goes.
             if let Some(panel) = app.get_webview_window(PANEL) {
-                let handle = panel.clone();
+                let handle = app.handle().clone();
                 panel.on_window_event(move |event| {
                     if let WindowEvent::Focused(false) = event {
-                        let app = handle.app_handle();
-                        if app
-                            .try_state::<Arc<Signins>>()
-                            .is_some_and(|signins| signins.any_running())
-                            || !handle.is_visible().unwrap_or(false)
-                        {
-                            return;
-                        }
-                        let _ = handle.hide();
-                        if let Some(hidden) = app.try_state::<PanelHidden>() {
-                            *hidden.0.lock().unwrap() = Some(Instant::now());
-                        }
+                        hide_left_panel(&handle);
                     }
                 });
+            }
+            // macOS does not always hand the focus to an app that is not in front (activation is a request since
+            // macOS 14), and a panel that never had the focus never loses it. So a click anywhere outside EB MCP
+            // closes the panel too, whether it had the focus or not.
+            #[cfg(target_os = "macos")]
+            {
+                let handle = app.handle().clone();
+                outside_clicks::watch(move || hide_left_panel(&handle));
             }
             Ok(())
         })
@@ -1919,6 +1969,15 @@ pub fn run() {
             {
                 api.prevent_close();
                 let _ = window.hide();
+            }
+            // A click in the main window leaves the panel too, also when the panel never had the focus to lose.
+            if window.label() == MAIN
+                && let WindowEvent::Focused(true) = event
+            {
+                hide_left_panel(window.app_handle());
+            }
+            if let WindowEvent::ThemeChanged(_) = event {
+                glass::theme_changed(window.app_handle(), window.label());
             }
             // Gone for good (the app quits): its glass views are forgotten without touching the window.
             if let WindowEvent::Destroyed = event {
@@ -2096,25 +2155,6 @@ mod tests {
             assert!(!stays_behind(Some(ours)), "{ours}");
         }
         assert!(!stays_behind(None));
-    }
-
-    #[test]
-    fn the_menu_bar_counts_what_waits() {
-        assert_eq!(tray_badge(0), (None, "EB MCP".to_owned()));
-        assert_eq!(
-            tray_badge(1),
-            (
-                Some("1".to_owned()),
-                "EB MCP: 1 wijziging wacht op je akkoord".to_owned()
-            )
-        );
-        assert_eq!(
-            tray_badge(12),
-            (
-                Some("12".to_owned()),
-                "EB MCP: 12 wijzigingen wachten op je akkoord".to_owned()
-            )
-        );
     }
 
     #[test]

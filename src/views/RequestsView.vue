@@ -404,12 +404,12 @@ function initials(text: string | null): string {
 <style scoped>
 .page { height: 100%; display: flex; flex-direction: column; }
 .filters { flex: none; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 2px 16px 10px; }
-.tabs { display: inline-flex; gap: 2px; padding: 2px; border-radius: 999px; background: var(--subtle); }
+.tabs { display: inline-flex; gap: 2px; padding: 2px; border-radius: 999px; background: var(--seg-track); }
 .tab { height: 24px; padding: 0 11px; border: 0; border-radius: 999px; background: transparent; font-size: 12px; display: inline-flex; gap: 5px; align-items: center; transition: background-color 180ms var(--ease), box-shadow 180ms var(--ease); }
 .tab:hover { background: var(--hover); }
 .tab.on { background: var(--seg-on); box-shadow: var(--seg-on-shadow); font-weight: 500; }
 .count { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
-.search { box-sizing: border-box; width: 200px; height: 24px; padding: 0 10px; border: 0; border-radius: 8px; background: var(--field-bg); box-shadow: inset 0 0 0 0.5px var(--field); font-size: 12px; outline: none; -webkit-user-select: text; user-select: text; }
+.search { box-sizing: border-box; width: 200px; height: 24px; padding: 0 10px; border: 0; border-radius: 8px; background: var(--search-bg); font-size: 12px; outline: none; -webkit-user-select: text; user-select: text; transition: box-shadow 150ms ease; }
 .search:focus { box-shadow: inset 0 0 0 1px var(--accent), 0 0 0 3.5px rgba(10, 132, 255, 0.42); }
 .pick { height: 24px; padding: 0 10px; border: 0; border-radius: 999px; background: var(--glass-bar); box-shadow: var(--glass-bar-edge); font-size: 12px; transition: background-color 150ms ease; }
 .pick.on { background: var(--info-soft); color: var(--info); box-shadow: inset 0 0 0 0.5px var(--accent); }
@@ -478,9 +478,9 @@ function initials(text: string | null): string {
 .dot.on-static { background: var(--success-solid); }
 .dur { display: flex; align-items: center; gap: 6px; font-size: 12px; font-variant-numeric: tabular-nums; }
 .status .clip, .dur .clip { min-width: 0; }
-.bar { width: 32px; height: 4px; border-radius: 2px; background: var(--line-soft); overflow: hidden; flex: none; }
-.bar span { display: block; height: 4px; background: #0a84ff; }
-.bar span.slow { background: #ff9f0a; }
+.bar { width: 32px; height: 4px; border-radius: 2px; background: var(--track); overflow: hidden; flex: none; }
+.bar span { display: block; height: 4px; background: var(--chart-eb); }
+.bar span.slow { background: var(--chart-limit); }
 /*
  * A call that waited for approval: its bar in the phases' colours, the wait striped. Beside the work time a muted
  * "+ 47,3 s gewacht" that gives way first: it shrinks to an ellipsis before the number does, and only a wide list shows it.
@@ -522,15 +522,15 @@ h3 { display: flex; align-items: center; margin: 0; }
 .wf { display: grid; grid-template-columns: minmax(0, 1fr) 1fr 58px; gap: 8px; align-items: center; height: 28px; padding: 0 6px; border: 0; border-radius: 8px; background: transparent; text-align: left; transition: background-color 120ms ease; }
 .wf:hover { background: var(--hover); }
 .wf .path { font-size: 11px; }
-.wf-track { position: relative; height: 8px; border-radius: 3px; background: var(--sunken); }
-.wf-bar { position: absolute; top: 0; bottom: 0; border-radius: 3px; background: #0a84ff; }
-.wf-bar.bad { background: #d93025; }
+.wf-track { position: relative; height: 8px; border-radius: 3px; background: var(--track); }
+.wf-bar { position: absolute; top: 0; bottom: 0; border-radius: 3px; background: var(--chart-eb); }
+.wf-bar.bad { background: var(--chart-err); }
 .wait-view { gap: 10px; }
 .figures { margin: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
 .figure { min-width: 0; padding: 7px 9px; border-radius: 10px; background: var(--sunken); }
 .figure dt { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .figure dd { margin: 2px 0 0; font-size: 15px; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.phase-bar { display: flex; gap: 1px; height: 10px; border-radius: 5px; overflow: hidden; background: var(--sunken); }
+.phase-bar { display: flex; gap: 1px; height: 10px; border-radius: 5px; overflow: hidden; background: var(--track); }
 .phase-bar .seg { flex: none; height: 100%; transition: width 300ms var(--ease); }
 .phase-bar .seg.wait { background: repeating-linear-gradient(135deg, var(--phase-wait) 0 4px, var(--phase-wait-stripe) 4px 7px); }
 .steps { margin: 0; padding: 0; list-style: none; }

@@ -53,7 +53,7 @@ export interface FilePreview {
   data: string
 }
 
-export type ApprovalStatus = 'waiting' | 'running' | 'done' | 'failed' | 'refused' | 'lapsed' | 'withdrawn' | 'returned'
+export type ApprovalStatus = 'waiting' | 'running' | 'done' | 'failed' | 'unknown' | 'refused' | 'lapsed' | 'withdrawn' | 'returned'
 /** How the proposal was answered: by the user, without approval (the account books freely), or not in time. */
 export type ApprovalDecision = 'approved' | 'refused' | 'auto' | 'lapsed' | 'withdrawn' | 'returned'
 
@@ -188,6 +188,8 @@ export const STATUSES: { value: ApprovalStatus; label: string; tone: StatusTone 
   { value: 'running', label: 'Bezig', tone: 'run' },
   { value: 'done', label: 'Uitgevoerd', tone: 'ok' },
   { value: 'failed', label: 'Mislukt', tone: 'bad' },
+  // Sent to e-Boekhouden, and nobody knows whether it happened: the user looks before anyone tries again.
+  { value: 'unknown', label: 'Onbekend', tone: 'warn' },
   { value: 'refused', label: 'Geweigerd', tone: 'off' },
   { value: 'lapsed', label: 'Vervallen', tone: 'off' },
   // Taken back by the AI client itself (akkoord_intrekken) before the user answered.

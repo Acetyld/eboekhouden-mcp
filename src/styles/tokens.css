@@ -1,5 +1,7 @@
-/* macOS 26 look, as on the design boards (eb-mcp-design). The window behind
-   is the system's own material (vibrancy), so surfaces stay translucent. */
+/* macOS 26 look, modelled on System Settings: the window is white (dark: near black), grouped content sits in flat
+   grey cards without an edge or a shadow, and whatever lies inside a card (a track, a well, a segmented control) is
+   one grey step further. Depth comes from those two or three grey levels; only what floats above the window (the
+   sidebar card, popovers, sheets, alerts, toasts) casts a shadow. */
 :root {
   color-scheme: light dark;
   --font: -apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, sans-serif;
@@ -8,23 +10,42 @@
 
   --text: #1d1d1f;
   --label: #3c3c43;
-  --muted: #6e6e73;
+  /* Dark enough to stay readable (AA) on the white window, on a grey card and on a well inside that card. */
+  --muted: #606066;
   --off: #aeaeb2;
   --accent: #0a64d6;
   --accent-hover: #0857bd;
   --content: rgba(246, 246, 248, 0.72);
-  --group: rgba(255, 255, 255, 0.72);
-  --sunken: rgba(0, 0, 0, 0.035);
-  --subtle: rgba(0, 0, 0, 0.05);
+  /* A card is a wash rather than a solid grey, so it reads one step darker on the white window and on a sheet alike.
+     It has no edge and no shadow: --group-edge stays for the places that use it and is empty on purpose. */
+  --group: rgba(0, 0, 0, 0.04);
+  --group-edge: none;
+  /* For something whose own fill is --group (a choice tile): --hover on top of the card would barely show. */
+  --group-hover: rgba(0, 0, 0, 0.075);
+  /* A well inside a card (code, a path, a table head): one step darker than the card. */
+  --sunken: rgba(0, 0, 0, 0.045);
+  --subtle: rgba(0, 0, 0, 0.06);
   --hover: rgba(0, 0, 0, 0.045);
   --selected: rgba(0, 0, 0, 0.08);
-  --line-soft: rgba(0, 0, 0, 0.07);
+  --line-soft: rgba(0, 0, 0, 0.08);
   --line: rgba(0, 0, 0, 0.12);
   --field: rgba(0, 0, 0, 0.16);
-  --field-bg: rgba(255, 255, 255, 0.92);
+  /* Fields are white on the grey card, as System Settings has them. */
+  --field-bg: #ffffff;
+  /* A search field lies on the white window or a sheet, where a white field would not show: a grey fill, as the
+     search field of System Settings has. */
+  --search-bg: rgba(118, 118, 128, 0.12);
   --glass-bar: rgba(255, 255, 255, 0.62);
   --glass-bar-edge: inset 0 0.5px 0 rgba(255, 255, 255, 0.9), 0 0 0 0.5px rgba(0, 0, 0, 0.1), 0 2px 8px rgba(0, 0, 0, 0.06);
-  --group-edge: 0 0 0 0.5px rgba(0, 0, 0, 0.08), 0 1px 2px rgba(0, 0, 0, 0.04);
+  /* The groove behind a bar, a switch and a segmented control, and the lines and colours of a chart. The grooves
+     are one step darker than the card they lie in. */
+  --track: rgba(118, 118, 128, 0.2);
+  --seg-track: rgba(118, 118, 128, 0.16);
+  --chart-grid: rgba(0, 0, 0, 0.1);
+  --chart-eb: #0a6fe6;
+  --chart-mcp: #9a45d6;
+  --chart-err: #d93025;
+  --chart-limit: #d97706;
   --success: #1e7d32;
   --success-solid: #28a745;
   --success-soft: rgba(52, 199, 89, 0.15);
@@ -48,7 +69,9 @@
     --accent: #1f6fe0;
     --accent-hover: #2a7bec;
     --content: rgba(30, 30, 33, 0.62);
-    --group: rgba(255, 255, 255, 0.055);
+    /* Dark turns the steps around: a card is a step lighter than the window, what lies in it a step lighter still. */
+    --group: rgba(255, 255, 255, 0.06);
+    --group-hover: rgba(255, 255, 255, 0.1);
     --sunken: rgba(255, 255, 255, 0.045);
     --subtle: rgba(255, 255, 255, 0.08);
     --hover: rgba(255, 255, 255, 0.06);
@@ -56,10 +79,17 @@
     --line-soft: rgba(255, 255, 255, 0.08);
     --line: rgba(255, 255, 255, 0.14);
     --field: rgba(255, 255, 255, 0.22);
-    --field-bg: rgba(255, 255, 255, 0.07);
+    --field-bg: rgba(255, 255, 255, 0.08);
+    --search-bg: rgba(255, 255, 255, 0.09);
     --glass-bar: rgba(255, 255, 255, 0.1);
     --glass-bar-edge: inset 0 0.5px 0 rgba(255, 255, 255, 0.18), 0 0 0 0.5px rgba(255, 255, 255, 0.1), 0 2px 8px rgba(0, 0, 0, 0.3);
-    --group-edge: 0 0 0 0.5px rgba(255, 255, 255, 0.08);
+    --track: rgba(255, 255, 255, 0.14);
+    --seg-track: rgba(118, 118, 128, 0.3);
+    --chart-grid: rgba(255, 255, 255, 0.1);
+    --chart-eb: #3b93ff;
+    --chart-mcp: #c77af5;
+    --chart-err: #ff5a4f;
+    --chart-limit: #ff9f0a;
     --success: #32d74b;
     --success-solid: #30d158;
     --success-soft: rgba(48, 209, 88, 0.16);
@@ -81,46 +111,53 @@
   :root { --content: #1e1e21; --glass-bar: #3a3a3e; }
 }
 
-/* The window and its floating sidebar, as on the boards (common.py: gWin, gSide, gSideEdge).
-   The window's own vibrancy is underneath, so both stay translucent. */
+/* The window and its floating sidebar. The content's background is opaque, as System Settings has it, and the sidebar
+   card is the one translucent surface: light grey glass on the white window. */
 :root {
-  --glass-window: rgba(246, 246, 248, 0.86);
-  --glass-side: rgba(255, 255, 255, 0.46);
-  --glass-side-edge: inset 0 0.5px 0 rgba(255, 255, 255, 0.9), 0 0 0 0.5px rgba(0, 0, 0, 0.08), 0 6px 20px rgba(0, 0, 0, 0.06);
+  /* --window-solid is the window's own background where macOS draws the sidebar's glass (glass.rs paints the same
+     value). --glass-window is the page's background where the CSS glass stands in (older macOS). */
+  --window-solid: #ffffff;
+  --glass-window: var(--window-solid);
+  /* The CSS glass of the card: over the white window it settles at about #ededef, the grey of System Settings. */
+  --glass-side: rgba(232, 232, 235, 0.78);
+  /* With native glass macOS draws the card, and glass over white looks white: the page lays this tint over it so
+     the card reads light grey all the same. */
+  --glass-side-tint: rgba(0, 0, 0, 0.06);
+  /* The card floats, so it keeps a shadow, but a very soft one: the grey already sets it apart from the window.
+     --glass-side-float is the part of the edge that lies outside the card, for native glass. */
+  --glass-side-float: 0 0 0 0.5px rgba(0, 0, 0, 0.07), 0 2px 10px rgba(0, 0, 0, 0.05);
+  --glass-side-edge: inset 0 0.5px 0 rgba(255, 255, 255, 0.7), var(--glass-side-float);
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --glass-window: rgba(30, 30, 33, 0.84);
+    --window-solid: #1e1e1e;
     --glass-side: rgba(255, 255, 255, 0.07);
-    --glass-side-edge: inset 0 0.5px 0 rgba(255, 255, 255, 0.16), 0 0 0 0.5px rgba(255, 255, 255, 0.08), 0 6px 20px rgba(0, 0, 0, 0.3);
+    --glass-side-tint: rgba(255, 255, 255, 0.05);
+    --glass-side-float: 0 0 0 0.5px rgba(255, 255, 255, 0.1), 0 2px 10px rgba(0, 0, 0, 0.35);
+    --glass-side-edge: inset 0 0.5px 0 rgba(255, 255, 255, 0.14), var(--glass-side-float);
   }
 }
-/* The opaque content behind the toolbar and the pages when macOS draws the sidebar's glass itself (AppShell.vue,
-   native-glass): white as a macOS 26 window's content (measured on Chatkeep), and its dark counterpart. */
-:root { --content-solid: #ffffff; }
-@media (prefers-color-scheme: dark) {
-  :root { --content-solid: #1e1e1e; }
-}
+/* Solid in place of glass, in the grey the glass would settle at over the window. */
 @media (prefers-reduced-transparency: reduce) {
-  :root { --glass-window: #f5f5f7; --glass-side: #ececf0; }
+  :root { --glass-side: #ededef; }
 }
 @media (prefers-reduced-transparency: reduce) and (prefers-color-scheme: dark) {
-  :root { --glass-window: #1e1e21; --glass-side: #2a2a2e; }
+  :root { --glass-side: #2e2e2e; }
 }
 
 :root {
   --glass-pop: rgba(246, 246, 248, 0.72);
   --sheet-solid: rgba(246, 246, 248, 0.97);
   --seg-on: #ffffff;
-  --seg-on-shadow: 0 1px 3px rgba(0, 0, 0, 0.14), 0 0 0 0.5px rgba(0, 0, 0, 0.06);
+  --seg-on-shadow: 0 1px 3px rgba(0, 0, 0, 0.16), 0 0 0 0.5px rgba(0, 0, 0, 0.1);
   --pop-shadow: 0 14px 44px rgba(0, 0, 0, 0.18), 0 0 0 0.5px rgba(0, 0, 0, 0.12), inset 0 0.5px 0 rgba(255, 255, 255, 0.85);
 }
 @media (prefers-color-scheme: dark) {
   :root {
     --glass-pop: rgba(40, 40, 44, 0.72);
     --sheet-solid: rgba(38, 38, 42, 0.97);
-    --seg-on: rgba(255, 255, 255, 0.2);
-    --seg-on-shadow: 0 1px 3px rgba(0, 0, 0, 0.3), inset 0 0.5px 0 rgba(255, 255, 255, 0.2);
+    --seg-on: #5b5b60;
+    --seg-on-shadow: 0 1px 3px rgba(0, 0, 0, 0.4), inset 0 0.5px 0 rgba(255, 255, 255, 0.22);
     --pop-shadow: 0 14px 44px rgba(0, 0, 0, 0.55), 0 0 0 0.5px rgba(255, 255, 255, 0.14), inset 0 0.5px 0 rgba(255, 255, 255, 0.2);
   }
 }

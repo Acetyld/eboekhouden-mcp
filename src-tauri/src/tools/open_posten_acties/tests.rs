@@ -9,6 +9,8 @@ fn post(factuur: &str, relatie_id: u64, open: f64) -> Post {
         bedrag: Some(121.0),
         open,
         vervaldatum: "2026-10-01T00:00:00".into(),
+        mut_nr: None,
+        betaalopdracht: String::new(),
     }
 }
 
@@ -424,6 +426,373 @@ fn reads_what_was_written_off() {
 }
 
 #[test]
+fn a_verrekening_does_not_go_out_when_the_posten_moved_while_it_waited() {
+    let voorgesteld = [post("F01195", 7, 12.1), post("F01196", 7, -12.1)];
+    assert!(nog_zoals_voorgesteld(&voorgesteld, &voorgesteld).is_ok());
+    // A payment came in on the invoice.
+    let betaald = [post("F01195", 7, 2.1), post("F01196", 7, -12.1)];
+    let refused = nog_zoals_voorgesteld(&voorgesteld, &betaald).unwrap_err();
+    assert!(
+        refused.contains("F01195") && refused.contains("niets verrekend"),
+        "{refused}"
+    );
+    // One of the two is no longer open at all.
+    let weg = [post("F01196", 7, -12.1)];
+    assert!(
+        nog_zoals_voorgesteld(&voorgesteld, &weg)
+            .unwrap_err()
+            .contains("niets meer")
+    );
+}
+
+#[test]
+fn builds_a_payment_file_only_for_posten_that_can_be_paid() {
+    let jansen = Begunstigde::from_relatie(
+        7,
+        &json!({"bedrijf": "Bakkerij Jansen", "iban": "nl91 abna 0417.1643.00"}),
+    );
+    assert_eq!(jansen.iban, "NL91ABNA0417164300");
+    let wie = std::slice::from_ref(&jansen);
+    let posten = [post("INK-1", 7, 100.0), post("INK-2", 7, 20.5)];
+    let built = betaalbestand(&posten, wie, "NL20 INGB 0001 2345 67", false, false).unwrap();
+    assert_eq!(
+        built.body,
+        json!({"batch": false, "iban": "NL20INGB0001234567", "openPosten": [{"factuur": "INK-1", "relatieId": 7}, {"factuur": "INK-2", "relatieId": 7}]})
+    );
+    assert_eq!(built.title, "Betaalbestand maken: 2 facturen voor € 120,50");
+    let shown = |label: &str| {
+        built
+            .lines
+            .iter()
+            .find(|l| l.label == label)
+            .map(|l| l.value.as_str())
+    };
+    assert_eq!(shown("Betalen van"), Some("NL20INGB0001234567"));
+    assert_eq!(
+        shown("Factuur INK-2"),
+        Some("€ 20,50 naar Bakkerij Jansen, NL91ABNA0417164300")
+    );
+    assert_eq!(shown("Totaal"), Some("€ 120,50"));
+    assert_eq!(shown("Op het afschrift"), Some("elke betaling apart"));
+    // No IBAN, a wrong IBAN, nothing to pay, no own IBAN: each refused in words, nothing skipped.
+    let none = betaalbestand(&posten, &[], "NL20INGB0001234567", false, false).unwrap_err();
+    assert!(
+        none.contains("Bakkerij Jansen") && none.contains("geen IBAN"),
+        "{none}"
+    );
+    let wrong = Begunstigde {
+        iban: "NL91ABNA0417164301".into(),
+        ..jansen.clone()
+    };
+    assert!(
+        betaalbestand(&posten, &[wrong], "NL20INGB0001234567", false, false)
+            .unwrap_err()
+            .contains("niet geldig")
+    );
+    let credit = [post("INK-3", 7, -5.0)];
+    assert!(
+        betaalbestand(&credit, wie, "NL20INGB0001234567", false, false)
+            .unwrap_err()
+            .contains("creditfactuur")
+    );
+    assert!(
+        betaalbestand(&posten, wie, " ", false, false)
+            .unwrap_err()
+            .contains("geen eigen IBAN")
+    );
+    assert!(
+        betaalbestand(&posten, wie, "NL00INGB0001234567", false, false)
+            .unwrap_err()
+            .contains("geen geldig IBAN")
+    );
+    // An invoice that was in a payment file before is said aloud.
+    let again = [Post {
+        betaalopdracht: "2026-11-26T00:00:00".into(),
+        ..post("INK-1", 7, 100.0)
+    }];
+    let warned = betaalbestand(&again, wie, "NL20INGB0001234567", false, false).unwrap();
+    assert!(
+        warned.lines.iter().any(|l| l.label == "Let op"
+            && l.value.contains("INK-1")
+            && l.value.contains("al een betaalopdracht")),
+        "{:?}",
+        warned.lines
+    );
+    assert!(built.lines.iter().all(|l| l.label != "Let op"));
+    // Sent on to the bank: the title and a line say so.
+    let sent = betaalbestand(&posten, wie, "NL20INGB0001234567", true, true).unwrap();
+    assert_eq!(
+        sent.title,
+        "Betaalbestand maken en naar de bank sturen: 2 facturen voor € 120,50"
+    );
+    assert!(
+        sent.lines
+            .iter()
+            .any(|l| l.label == "Naar de bank" && l.value.contains("ING"))
+    );
+    assert_eq!(sent.body["batch"], true);
+    assert!(betaalbestand(&[], wie, "NL20INGB0001234567", false, false).is_err());
+}
+
+#[test]
+fn reads_what_the_payment_file_export_answered() {
+    assert_eq!(
+        betaalbestand_gemaakt(&json!({"fileId": 12, "succesCount": 3})),
+        Ok((12, 3))
+    );
+    let refused =
+        betaalbestand_gemaakt(&json!({"errors": ["Factuur INK-1: geen IBAN"]})).unwrap_err();
+    assert!(
+        refused.contains("geen betaalopdrachten") && refused.contains("INK-1"),
+        "{refused}"
+    );
+    // No file id and no errors: unknown, never a plain failure.
+    for answer in [
+        Value::Null,
+        json!({"succesCount": 1}),
+        json!({"fileId": 0}),
+        json!({"errors": []}),
+    ] {
+        assert_eq!(betaalbestand_gemaakt(&answer), Err("onbekend".to_owned()));
+    }
+    assert!(iban_geldig("GB82WEST12345698765432") && !iban_geldig("NL91ABNA041716430"));
+}
+
+#[test]
+fn sends_to_ing_only_with_what_the_export_named_and_reads_the_page_strictly() {
+    let answer = json!({"filename": "BETAL_1_01-12-2026_3.xml", "aditFileName": "EBOEK_CT_20261201080103_9097", "fileId": 5, "bankKoppel": "ING", "koppelId": 301, "succesCount": 1});
+    assert_eq!(
+        ing_verzending(&answer).unwrap(),
+        [
+            ("ACTION", "SENDLOM"),
+            ("SOORT", "PAY"),
+            ("f", "BETAL_1_01-12-2026_3.xml"),
+            ("O", "EBOEK_CT_20261201080103_9097.xml"),
+            ("RKID", "301")
+        ]
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+    );
+    // Another bank, no koppeling, or a name that is not a plain file name: nothing is sent.
+    for (key, value) in [
+        ("bankKoppel", json!("RABOV2")),
+        ("bankKoppel", Value::Null),
+        ("koppelId", json!(0)),
+        ("filename", json!("../x.xml")),
+        ("aditFileName", json!("a&b")),
+    ] {
+        let mut other = answer.clone();
+        other[key] = value;
+        assert_eq!(ing_verzending(&other), None, "{key}");
+    }
+    let page = "<h2>VERZENDING VOLTOOID</h2><p>Het bestand is verzonden naar de ING.</p>";
+    assert_eq!(
+        naar_ing(200, Some(page), false, None)["uitkomst"],
+        "verstuurd"
+    );
+    assert_eq!(
+        naar_ing(
+            200,
+            Some("<form><input name=txtWachtwoord></form>"),
+            true,
+            None
+        )["uitkomst"],
+        "niet_verstuurd"
+    );
+    // The words on an error page do not count, and a request that never went out was certainly not sent.
+    assert_eq!(
+        naar_ing(500, Some(page), false, None)["uitkomst"],
+        "onbekend"
+    );
+    assert_eq!(
+        naar_ing(
+            0,
+            None,
+            false,
+            Some("Niet ingelogd bij X. Log in met de tool inloggen.")
+        )["uitkomst"],
+        "niet_verstuurd"
+    );
+    for (body, error) in [
+        (Some("<p>Er ging iets mis</p>"), None),
+        (None, Some("e-Boekhouden antwoordde niet binnen 30 s")),
+        (Some(""), None),
+    ] {
+        let unknown = naar_ing(if body.is_some() { 200 } else { 0 }, body, false, error);
+        assert_eq!(unknown["uitkomst"], "onbekend");
+        assert!(unknown["let_op"].as_str().unwrap().contains("niet opnieuw"));
+    }
+}
+
+#[test]
+fn settles_an_invoice_against_its_credit_note() {
+    let factuur = Post {
+        mut_nr: Some(4686),
+        ..post("F01195", 7, 12.1)
+    };
+    let credit = Post {
+        bedrag: Some(-12.1),
+        mut_nr: Some(4701),
+        ..post("F01228", 7, -12.1)
+    };
+    let built = verrekenen(Kant::Debiteuren, &[factuur.clone(), credit.clone()], false).unwrap();
+    assert_eq!(
+        built.body,
+        json!({"CredDeb": "D", "FactuurNummer1": "F01195", "RelatieId1": 7, "mutnummer1": 4686,
+               "FactuurNummer2": "F01228", "RelatieId2": 7, "mutnummer2": 4701})
+    );
+    assert_eq!(
+        built.title,
+        "Open posten verrekenen: factuur F01195 met F01228 van Bakkerij Jansen"
+    );
+    assert_eq!(
+        label(&built, "Soort"),
+        Some("open posten debiteuren (te ontvangen)")
+    );
+    assert_eq!(
+        label(&built, "Factuur F01195"),
+        Some("Bakkerij Jansen: nog open € 12,10 van € 121,00, vervaldatum 01-10-2026")
+    );
+    assert_eq!(
+        label(&built, "Factuur F01228"),
+        Some("Bakkerij Jansen: nog open € -12,10, vervaldatum 01-10-2026")
+    );
+    assert_eq!(label(&built, "Verschil"), Some("€ 0,00"));
+    assert!(
+        label(&built, "Gevolg")
+            .unwrap()
+            .contains("memoriaalmutaties")
+    );
+    assert_eq!(label(&built, "Let op"), None);
+    // Suppliers go out as C.
+    let crediteuren =
+        verrekenen(Kant::Crediteuren, &[credit.clone(), factuur.clone()], false).unwrap();
+    assert_eq!(crediteuren.body["CredDeb"], "C");
+    assert_eq!(crediteuren.body["FactuurNummer1"], "F01228");
+
+    // Any other number than two, two of one sign and two relaties are refused.
+    for posten in [
+        vec![factuur.clone()],
+        vec![factuur.clone(), credit.clone(), credit.clone()],
+    ] {
+        let refused = verrekenen(Kant::Debiteuren, &posten, true).unwrap_err();
+        assert!(refused.contains("precies twee"), "{refused}");
+    }
+    let same_sign = verrekenen(
+        Kant::Debiteuren,
+        &[
+            factuur.clone(),
+            Post {
+                mut_nr: Some(1),
+                ..post("F2", 7, 5.0)
+            },
+        ],
+        true,
+    )
+    .unwrap_err();
+    assert!(
+        same_sign.contains("vallen niet tegen elkaar weg"),
+        "{same_sign}"
+    );
+    let two_relaties = verrekenen(
+        Kant::Debiteuren,
+        &[
+            factuur.clone(),
+            Post {
+                relatie_id: 8,
+                ..credit.clone()
+            },
+        ],
+        true,
+    )
+    .unwrap_err();
+    assert!(
+        two_relaties.contains("verschillende relaties"),
+        "{two_relaties}"
+    );
+
+    // Amounts that do not cancel go only when asked for, and the approval says what is not known.
+    let part = Post {
+        mut_nr: Some(4702),
+        ..post("F01229", 7, -2.1)
+    };
+    let refused =
+        verrekenen(Kant::Debiteuren, &[factuur.clone(), part.clone()], false).unwrap_err();
+    assert!(
+        refused.contains("verschil is € 10,00") && refused.contains("verschil_toestaan"),
+        "{refused}"
+    );
+    let allowed = verrekenen(Kant::Debiteuren, &[factuur.clone(), part], true).unwrap();
+    assert_eq!(label(&allowed, "Verschil"), Some("€ 10,00"));
+    assert!(
+        label(&allowed, "Gevolg")
+            .unwrap()
+            .contains("bepaalt e-Boekhouden zelf")
+    );
+    assert!(label(&allowed, "Let op").unwrap().contains("bepaalt zelf"));
+
+    // Without the mutatie number of the grid there is nothing to send.
+    let no_number = verrekenen(
+        Kant::Debiteuren,
+        &[factuur, post("F01228", 7, -12.1)],
+        false,
+    )
+    .unwrap_err();
+    assert!(
+        no_number.contains("geen mutatienummer bij factuur F01228"),
+        "{no_number}"
+    );
+}
+
+#[test]
+fn reads_what_was_settled_and_what_stays_open() {
+    let posten = [post("F01195", 7, 12.1), post("F01228", 7, -12.1)];
+    let answer = json!({"mutatieNummer1": "9993", "mutatieId1": 501, "mutatieNummer2": 9994, "mutatieId2": 502});
+    // Both gone from the open posten: nothing is open any more.
+    assert_eq!(
+        verrekend(&answer, &posten, Some(&[post("F999", 7, 50.0)])),
+        json!({"uitkomst": "verrekend",
+               "mutaties": [9993, 9994],
+               "mutatie_ids": [501, 502],
+               "na_het_verrekenen": [{"factuur": "F01195", "nog_open": 0.0}, {"factuur": "F01228", "nog_open": 0.0}]})
+    );
+    // What e-Boekhouden left open is reported as it is; a failed read says so.
+    let rest = verrekend(&answer, &posten, Some(&[post("F01195", 7, 10.0)]));
+    assert_eq!(rest["na_het_verrekenen"][0]["nog_open"], 10.0);
+    let unread = verrekend(&answer, &posten, None);
+    assert_eq!(unread["uitkomst"], "verrekend");
+    assert_eq!(unread["na_het_verrekenen"][1]["nog_open"], "onbekend");
+    // No two mutatie numbers: unknown, with the advice to look first.
+    for answer in [
+        Value::Null,
+        json!({"mutatieNummer1": "9993"}),
+        json!({"mutatieNummer1": 0, "mutatieNummer2": 0}),
+    ] {
+        let unknown = verrekend(&answer, &posten, Some(&[]));
+        assert_eq!(unknown["uitkomst"], "onbekend");
+        assert!(unknown["let_op"].as_str().unwrap().contains("niet opnieuw"));
+        assert!(
+            unknown["voor_de_gebruiker"]
+                .as_str()
+                .unwrap()
+                .contains("niet zeker")
+        );
+    }
+    // No answer at all (a timeout): unknown as well, with the error and what is open now.
+    let silent = verrekening_onbekend(
+        "e-Boekhouden antwoordde niet op tijd",
+        &posten,
+        Some(&[post("F01195", 7, 12.1)]),
+    );
+    assert_eq!(silent["uitkomst"], "onbekend");
+    assert_eq!(silent["fout"], "e-Boekhouden antwoordde niet op tijd");
+    assert_eq!(
+        silent["na_het_verrekenen"],
+        json!([{"factuur": "F01195", "nog_open": 12.1}, {"factuur": "F01228", "nog_open": 0.0}])
+    );
+    assert!(silent["let_op"].as_str().unwrap().contains("niet op tijd"));
+}
+
+#[test]
 fn marks_or_archives_only_messages_in_the_inbox() {
     let inbox = [
         json!({"id": 31, "datum": "2026-11-10T09:15:00", "onderwerp": "Btw Q3", "van": "Cijfers & Co"}),
@@ -565,6 +934,10 @@ mod end_to_end {
                     };
                     seen.lock().unwrap().push((what, body));
                     if let Some(answer) = answers.lock().unwrap().get(&format!("{method} {path}")) {
+                        // `{"__status": 500}` stands for an answer with that status and no body.
+                        if let Some(status) = answer.get("__status").and_then(Value::as_u64) {
+                            return axum::http::StatusCode::from_u16(status as u16).unwrap().into_response();
+                        }
                         return axum::Json(answer.clone()).into_response();
                     }
                     let answer = match (method.as_str(), path.as_str()) {
@@ -678,6 +1051,197 @@ mod end_to_end {
         }
     }
 
+    #[tokio::test]
+    async fn a_payment_file_is_made_and_sent_to_the_bank_only_after_approval() {
+        use crate::approvals::Status;
+        let seen: Seen = Arc::default();
+        let answers: Answers = Arc::default();
+        let jar = Arc::new(crate::state::testing::FakeJar::default());
+        let state = Arc::new(crate::state::testing::state_with(
+            jar,
+            &eboekhouden(seen.clone(), answers.clone()).await,
+        ));
+        let account = state.accounts.add(input(Rights::AUTO)).unwrap();
+        state.jar_put("sessie", vec![("auth-token".into(), "jwt".into())]);
+        state.add_session(account.id, &account.label, "sessie");
+        let client = Client::start(state.clone()).await;
+        let changes = || {
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|(what, _)| !what.starts_with("GET ") && what != "POST auth")
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let reads = || {
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|(what, _)| what.starts_with("GET "))
+                .map(|(what, _)| what.clone())
+                .collect::<Vec<_>>()
+        };
+        let up = || {
+            let list = state.approvals.list();
+            assert_eq!(list.len(), 1, "{list:?}");
+            list.into_iter().next().unwrap()
+        };
+
+        // A betaalbestand always asks. A relatie without an IBAN is refused by name, without a proposal.
+        let betalen = |dir: &std::path::Path| json!({"posten": [{"factuur": "F001", "relatie_id": 7}], "groeperen": true, "map": dir.to_string_lossy()});
+        let dir = std::env::temp_dir().join(format!("ebmcp-betaal-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        answers.lock().unwrap().insert(
+            "GET administratie/iban".to_owned(),
+            json!("NL20INGB0001234567"),
+        );
+        let (is_error, text) = client.call("betaalbestand_maken", betalen(&dir)).await;
+        assert!(
+            is_error && text.contains("Bakkerij Jansen") && text.contains("geen IBAN"),
+            "{text}"
+        );
+        assert!(
+            state
+                .approvals
+                .list()
+                .iter()
+                .all(|p| p.tool != "betaalbestand_maken")
+        );
+        assert!(changes().is_empty());
+        let relatie = |iban: &str| json!({"id": 7, "bedrijf": "Bakkerij Jansen", "iban": iban});
+        answers.lock().unwrap().insert(
+            "GET relatie/7".to_owned(),
+            relatie("NL91 ABNA 0417 1643 00"),
+        );
+        answers.lock().unwrap().insert(
+            "GET administratie/iban".to_owned(),
+            json!("NL20INGB0001234567"),
+        );
+        answers.lock().unwrap().insert(
+            "POST openpost/export/betaalbestand".to_owned(),
+            json!({"fileId": 4411, "succesCount": 1, "bankKoppel": "ING", "filename": "x.xml", "koppelId": 9}),
+        );
+        answers.lock().unwrap().insert(
+            "GET openpost/export/betaalbestand/download".to_owned(),
+            json!("<Document/>"),
+        );
+        let (_, text) = client.call("betaalbestand_maken", betalen(&dir)).await;
+        let id = waiting_id(&text);
+        let proposal = up();
+        assert!(proposal.danger);
+        assert_eq!(
+            proposal.title,
+            "Betaalbestand maken: 1 factuur voor € 100,00"
+        );
+        assert!(
+            proposal.lines.iter().any(|l| l.label == "Factuur F001"
+                && l.value == "€ 100,00 naar Bakkerij Jansen, NL91ABNA0417164300"),
+            "{:?}",
+            proposal.lines
+        );
+        assert!(changes().is_empty());
+        // The IBAN of the relatie changes while the proposal waits: nothing goes out.
+        answers
+            .lock()
+            .unwrap()
+            .insert("GET relatie/7".to_owned(), relatie("NL02ABNA0123456789"));
+        assert!(state.approvals.decide(id, true, 1));
+        assert_eq!(settled(&state, id).await, Status::Failed);
+        assert!(changes().is_empty(), "{:?}", changes());
+        answers
+            .lock()
+            .unwrap()
+            .insert("GET relatie/7".to_owned(), relatie("NL91ABNA0417164300"));
+        let (_, text) = client.call("betaalbestand_maken", betalen(&dir)).await;
+        let id = waiting_id(&text);
+        assert!(state.approvals.decide(id, true, 1));
+        assert_eq!(settled(&state, id).await, Status::Done);
+        assert_eq!(
+            changes(),
+            vec![(
+                "POST openpost/export/betaalbestand".to_owned(),
+                json!({"batch": true, "iban": "NL20INGB0001234567", "openPosten": [{"factuur": "F001", "relatieId": 7}]})
+            )]
+        );
+        assert!(
+            reads()
+                .iter()
+                .any(|r| r == "GET openpost/export/betaalbestand/download?clId=4411"),
+            "{:?}",
+            reads()
+        );
+        let (_, text) = client
+            .call("akkoord_status", json!({"voorstel_id": id}))
+            .await;
+        assert!(
+            text.contains(r#""uitkomst":"gemaakt""#)
+                && text.contains(r#""aantal":1"#)
+                && text.contains(r#""bankkoppeling":"ING""#),
+            "{text}"
+        );
+        let saved: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(saved.len(), 1, "{saved:?}");
+        assert!(saved[0].extension().is_some_and(|e| e == "xml"));
+        seen.lock().unwrap().clear();
+
+        // Sending on to the bank needs the session of the classic site: without it nothing is made at all.
+        let mut sturen = betalen(&dir);
+        sturen["naar_bank"] = json!(true);
+        let (is_error, text) = client.call("betaalbestand_maken", sturen.clone()).await;
+        assert!(
+            is_error && text.contains("oude site") && text.contains("niets gemaakt"),
+            "{text}"
+        );
+        assert!(changes().is_empty());
+        answers
+            .lock()
+            .unwrap()
+            .insert("GET /bh/updatesessie.asp".to_owned(), json!("ok"));
+        answers.lock().unwrap().insert(
+            "POST openpost/export/betaalbestand".to_owned(),
+            json!({"fileId": 4412, "succesCount": 1, "bankKoppel": "ING", "filename": "BETAL_1.xml", "aditFileName": "EBOEK_CT_1", "koppelId": 9}),
+        );
+        answers.lock().unwrap().insert(
+            "GET /bh/mingz.asp".to_owned(),
+            json!("<h2>VERZENDING VOLTOOID</h2> Het bestand is verzonden naar de ING."),
+        );
+        let (_, text) = client.call("betaalbestand_maken", sturen).await;
+        let id = waiting_id(&text);
+        assert_eq!(
+            up().title,
+            "Betaalbestand maken en naar de bank sturen: 1 factuur voor € 100,00"
+        );
+        // Nothing is sent to the bank, and nothing made, before the approval.
+        assert!(changes().is_empty());
+        assert!(
+            reads().iter().all(|r| !r.contains("mingz")),
+            "{:?}",
+            reads()
+        );
+        assert!(state.approvals.decide(id, true, 1));
+        assert_eq!(settled(&state, id).await, Status::Done);
+        let sent: Vec<String> = reads()
+            .into_iter()
+            .filter(|r| r.contains("mingz"))
+            .collect();
+        assert_eq!(
+            sent,
+            ["GET /bh/mingz.asp?ACTION=SENDLOM&SOORT=PAY&f=BETAL_1.xml&O=EBOEK_CT_1.xml&RKID=9"]
+        );
+        let (_, text) = client
+            .call("akkoord_status", json!({"voorstel_id": id}))
+            .await;
+        assert!(
+            text.contains(r#""naar_bank":{"bank":"ING""#)
+                && text.contains(r#""uitkomst":"verstuurd""#),
+            "{text}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     fn waiting_id(text: &str) -> u64 {
         let value: Value =
             serde_json::from_str(text).unwrap_or_else(|_| panic!("not JSON: {text}"));
@@ -780,6 +1344,14 @@ mod end_to_end {
         for (tool, arguments) in [
             ("aanmaning_versturen", reminder.clone()),
             ("openpost_afboeken", reminder.clone()),
+            (
+                "openposten_verrekenen",
+                json!({"posten": [{"factuur": "F001", "relatie_id": 7}, {"factuur": "C001", "relatie_id": 7}]}),
+            ),
+            (
+                "betaalbestand_maken",
+                json!({"posten": [{"factuur": "F001", "relatie_id": 7}]}),
+            ),
             ("bericht_gelezen", json!({"ids": [31]})),
             ("bericht_archiveren", json!({"ids": [31]})),
             (
@@ -902,6 +1474,149 @@ mod end_to_end {
         );
         seen.lock().unwrap().clear();
 
+        // Settling two open posten always asks too. One post, or two that do not cancel, is refused without a
+        // proposal; the pair goes out as e-Boekhouden's own screen sends it, and the answer names the mutaties.
+        let paar = json!({"posten": [{"factuur": "F001", "relatie_id": 7}, {"factuur": "C001", "relatie_id": 7}]});
+        let (is_error, text) = client
+            .call(
+                "openposten_verrekenen",
+                json!({"posten": [{"factuur": "F001", "relatie_id": 7}]}),
+            )
+            .await;
+        assert!(is_error && text.contains("precies twee"), "{text}");
+        assert!(reads().is_empty(), "{:?}", reads());
+        let grid = |credit: f64| {
+            json!({
+                "colMetadata": [{"name": "mutFactuur"}, {"name": "mutNr"}, {"name": "relatieId"}, {"name": "bedrijf"}, {"name": "sBedrag"}, {"name": "teOntvangen"}, {"name": "vervaldatum"}],
+                "data": [["F001", 4686, 7, "Bakkerij Jansen", 121.0, 100.0, "2026-10-01T00:00:00"],
+                         ["C001", 4701, 7, "Bakkerij Jansen", credit, credit, "2026-10-15T00:00:00"]]
+            })
+        };
+        answers
+            .lock()
+            .unwrap()
+            .insert("GET openpost/gridtable/openpost".to_owned(), grid(-40.0));
+        let (is_error, text) = client.call("openposten_verrekenen", paar.clone()).await;
+        assert!(is_error && text.contains("verschil is € 60,00"), "{text}");
+        assert!(
+            state
+                .approvals
+                .list()
+                .iter()
+                .all(|p| p.tool != "openposten_verrekenen")
+        );
+        assert!(changes().is_empty());
+        answers
+            .lock()
+            .unwrap()
+            .insert("GET openpost/gridtable/openpost".to_owned(), grid(-100.0));
+        answers.lock().unwrap().insert(
+            "POST openpost/verrekenen".to_owned(),
+            json!({"mutatieNummer1": "9993", "mutatieId1": 501, "mutatieNummer2": "9994", "mutatieId2": 502}),
+        );
+        let (_, text) = client.call("openposten_verrekenen", paar.clone()).await;
+        let id = waiting_id(&text);
+        let proposal = up();
+        assert!(proposal.danger);
+        assert_eq!(
+            proposal.title,
+            "Open posten verrekenen: factuur F001 met C001 van Bakkerij Jansen"
+        );
+        assert!(
+            proposal
+                .lines
+                .iter()
+                .any(|l| l.label == "Verschil" && l.value == "€ 0,00"),
+            "{:?}",
+            proposal.lines
+        );
+        assert!(changes().is_empty());
+        assert!(state.approvals.decide(id, true, 1));
+        assert_eq!(settled(&state, id).await, Status::Done);
+        assert_eq!(
+            changes(),
+            vec![(
+                "POST openpost/verrekenen".to_owned(),
+                json!({"CredDeb": "D", "FactuurNummer1": "F001", "RelatieId1": 7, "mutnummer1": 4686,
+                       "FactuurNummer2": "C001", "RelatieId2": 7, "mutnummer2": 4701})
+            )]
+        );
+        let (_, text) = client
+            .call("akkoord_status", json!({"voorstel_id": id}))
+            .await;
+        assert!(
+            text.contains(r#""uitkomst":"verrekend""#)
+                && text.contains(r#""mutaties":[9993,9994]"#),
+            "{text}"
+        );
+        seen.lock().unwrap().clear();
+
+        // e-Boekhouden gives no answer that says what happened (a server error, as a timeout would be): the two
+        // mutaties may be booked, so the history says unknown and not failed, with where the user looks first.
+        answers.lock().unwrap().insert(
+            "POST openpost/verrekenen".to_owned(),
+            json!({"__status": 500}),
+        );
+        let (_, text) = client.call("openposten_verrekenen", paar.clone()).await;
+        let id = waiting_id(&text);
+        assert!(state.approvals.decide(id, true, 1));
+        assert_eq!(settled(&state, id).await, Status::Unknown);
+        assert_eq!(changes().len(), 1, "sent once, never a second time");
+        let note = state.approvals.get(id).unwrap().record.note.unwrap();
+        assert!(
+            note.contains("niet zeker") && note.contains("open posten"),
+            "{note}"
+        );
+        let (_, text) = client
+            .call("akkoord_status", json!({"voorstel_id": id}))
+            .await;
+        let status: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(status["status"], "onbekend", "{status}");
+        assert_eq!(
+            status["resultaat"]["data"]["uitkomst"], "onbekend",
+            "{status}"
+        );
+        assert_eq!(
+            status["resultaat"]["data"]["na_het_verrekenen"],
+            json!([{"factuur": "F001", "nog_open": 100.0}, {"factuur": "C001", "nog_open": -100.0}]),
+            "{status}"
+        );
+        // It refuses in words: then nothing is booked and it is an error.
+        answers.lock().unwrap().insert(
+            "POST openpost/verrekenen".to_owned(),
+            json!({"__status": 403}),
+        );
+        let (_, text) = client.call("openposten_verrekenen", paar.clone()).await;
+        let id = waiting_id(&text);
+        assert!(state.approvals.decide(id, true, 1));
+        assert_eq!(settled(&state, id).await, Status::Failed);
+        answers.lock().unwrap().insert(
+            "POST openpost/verrekenen".to_owned(),
+            json!({"mutatieNummer1": "9993", "mutatieId1": 501, "mutatieNummer2": "9994", "mutatieId2": 502}),
+        );
+        seen.lock().unwrap().clear();
+
+        // A payment or credit booked while the proposal waited: the open posten are read again after the
+        // approval, and the verrekening the user approved for other amounts does not go out.
+        let (_, text) = client.call("openposten_verrekenen", paar).await;
+        let id = waiting_id(&text);
+        answers
+            .lock()
+            .unwrap()
+            .insert("GET openpost/gridtable/openpost".to_owned(), grid(-90.0));
+        assert!(state.approvals.decide(id, true, 1));
+        assert_eq!(settled(&state, id).await, Status::Failed);
+        assert!(changes().is_empty(), "{:?}", changes());
+        let (_, text) = client
+            .call("akkoord_status", json!({"voorstel_id": id}))
+            .await;
+        assert!(
+            text.contains("C001") && text.contains("niets verrekend"),
+            "{text}"
+        );
+        answers.lock().unwrap().clear();
+        seen.lock().unwrap().clear();
+
         // Archiving is an ordinary change: on this account it goes without asking.
         let (is_error, text) = client
             .call("bericht_archiveren", json!({"ids": [31]}))
@@ -997,8 +1712,20 @@ mod end_to_end {
         let (_, text) = client.call("aanmaning_versturen", reminder.clone()).await;
         let id = waiting_id(&text);
         assert!(state.approvals.decide(id, true, 1));
-        assert_eq!(settled(&state, id).await, Status::Done);
+        assert_eq!(settled(&state, id).await, Status::Unknown);
+        assert!(
+            state
+                .approvals
+                .get(id)
+                .unwrap()
+                .record
+                .note
+                .unwrap()
+                .contains("historie"),
+            "the history says where to look"
+        );
         let status = status_of(id).await;
+        assert_eq!(status["status"], "onbekend", "{status}");
         assert_eq!(
             status["resultaat"]["data"]["uitkomst"], "onbekend",
             "{status}"

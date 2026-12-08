@@ -172,10 +172,38 @@ pub fn setup(app: &tauri::App) {
         if let Err(e) = main.set_effects(None) {
             log::warn!("window material not cleared for native glass: {e}");
         }
-        let target = main.clone();
-        if let Err(e) = main.run_on_main_thread(move || platform::opaque_background(&target)) {
-            log::warn!("opaque window background not set for native glass: {e}");
-        }
+        paint_background(&main);
+    }
+}
+
+/// The window's background behind the page, light and dark, as sRGB parts from 0 to 1: #ffffff and #1e1e1e, the
+/// same values as `--window-solid` in tokens.css.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn window_colour(dark: bool) -> (f64, f64, f64) {
+    if dark {
+        (30.0 / 255.0, 30.0 / 255.0, 30.0 / 255.0)
+    } else {
+        (1.0, 1.0, 1.0)
+    }
+}
+
+/// Paints the main window's background in the colour of its current appearance.
+fn paint_background(main: &WebviewWindow) {
+    let dark = matches!(main.theme(), Ok(tauri::Theme::Dark));
+    let target = main.clone();
+    if let Err(e) = main.run_on_main_thread(move || platform::opaque_background(&target, dark)) {
+        log::warn!("opaque window background not set for native glass: {e}");
+    }
+}
+
+/// The window went from light to dark or back (the system did, or Weergave in Instellingen): its own background
+/// follows. Only where native glass is on; elsewhere the window keeps its material.
+pub fn theme_changed(app: &AppHandle, label: &str) {
+    if label != MAIN || !enabled(app) {
+        return;
+    }
+    if let Some(main) = app.get_webview_window(MAIN) {
+        paint_background(&main);
     }
 }
 
@@ -306,7 +334,7 @@ mod platform {
 
     /// The window paints its own background again. The transparent window, which the transparent webview needs,
     /// would otherwise show the desktop through the glass.
-    pub fn opaque_background(window: &WebviewWindow) {
+    pub fn opaque_background(window: &WebviewWindow, dark: bool) {
         if MainThreadMarker::new().is_none() {
             log::warn!("opaque window background asked off the main thread; not set");
             return;
@@ -315,10 +343,21 @@ mod platform {
         else {
             return;
         };
-        // SAFETY: main thread (checked above). +windowBackgroundColor returns the system's dynamic window colour, which
-        // follows the window's appearance. -setBackgroundColor: is NSWindow's setter and takes an NSColor (nil allowed).
+        let (red, green, blue) = super::window_colour(dark);
+        // One colour under the whole window, white or near black as System Settings has it, in place of the grey
+        // window colour: on macOS 26 the sidebar's glass floats over the content, so the strip around the card and
+        // the page beside it are one background with no edge between them, and the grey cards of the pages stand
+        // out on it. The page paints no background of its own (AppShell.vue).
+        // SAFETY: main thread (checked above). +colorWithSRGBRed:green:blue:alpha: takes four CGFloats (f64 here)
+        // and returns an NSColor. -setBackgroundColor: is NSWindow's setter and takes an NSColor (nil allowed).
         unsafe {
-            let color: Option<Retained<AnyObject>> = msg_send![color_class, windowBackgroundColor];
+            let color: Option<Retained<AnyObject>> = msg_send![
+                color_class,
+                colorWithSRGBRed: red,
+                green: green,
+                blue: blue,
+                alpha: 1.0f64
+            ];
             let _: () = msg_send![ns_window, setBackgroundColor: color.as_deref()];
         }
     }
@@ -460,7 +499,7 @@ mod platform {
         false
     }
 
-    pub fn opaque_background(_window: &WebviewWindow) {}
+    pub fn opaque_background(_window: &WebviewWindow, _dark: bool) {}
 
     pub fn apply(
         _window: &WebviewWindow,

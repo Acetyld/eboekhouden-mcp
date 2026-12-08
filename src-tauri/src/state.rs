@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
@@ -97,7 +97,17 @@ pub struct AppState {
     /// How long a tool call waits for the user's approval, in seconds; 0 when it answers at once with status
     /// wacht (Instellingen, Wacht op akkoord in de aanroep). Set by lib.rs from the settings.
     approval_wait_secs: AtomicU64,
+    /// When EB MCP last signed an account in again by itself after its session expired (`revive`).
+    revived: Mutex<HashMap<Uuid, Instant>>,
 }
+
+/// EB MCP signs an account in again by itself at most once in this time: a sign-in that keeps failing can get the
+/// account blocked at e-Boekhouden, so a second failure is the user's to look at.
+const REVIVE_EVERY: Duration = Duration::from_secs(10 * 60);
+
+/// How long a call waits for that sign-in. A sign-in takes a few seconds; the rest is 1Password or Touch ID
+/// waiting for the user, and then the call answers that the account is not signed in, as before.
+const REVIVE_WAIT: Duration = Duration::from_secs(40);
 
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -121,6 +131,7 @@ impl AppState {
             signins: Arc::default(),
             sign_in: OnceLock::new(),
             approval_wait_secs: AtomicU64::new(0),
+            revived: Mutex::default(),
         }
     }
 
@@ -210,6 +221,7 @@ impl AppState {
             && old.key != key
         {
             self.jar.sign_out(&old.key);
+            self.jar.sign_out(&classic_key(&old.key));
         }
         let _ = self.events.send(AppEvent::SessionsChanged);
     }
@@ -229,6 +241,7 @@ impl AppState {
         if let Some(session) = &removed {
             log::info!("uitgelogd {}: {why}", session.label);
             self.jar.sign_out(&session.key);
+            self.jar.sign_out(&classic_key(&session.key));
             let _ = self.events.send(AppEvent::SessionsChanged);
         }
         removed.is_some()
@@ -326,7 +339,9 @@ impl AppState {
                 (call, None)
             }
             Ok((cookies, label)) => {
-                let (call, hash) = self.client.editor_open(&cookies, path).await;
+                let (call, hash) =
+                    crate::ebapi::in_lane(account_id, self.client.editor_open(&cookies, path))
+                        .await;
                 if call.error.is_some() && matches!(call.status, 300..=399 | 401) {
                     self.mark_expired(account_id);
                 }
@@ -355,7 +370,11 @@ impl AppState {
                 call
             }
             Ok((cookies, label)) => {
-                let call = self.client.editor(&cookies, method, path, body).await;
+                let call = crate::ebapi::in_lane(
+                    account_id,
+                    self.client.editor(&cookies, method, path, body),
+                )
+                .await;
                 self.log_call(&call, account_id, label, parent, client, true);
                 call
             }
@@ -370,6 +389,58 @@ impl AppState {
         parent: Option<u64>,
         client: &str,
     ) -> (ApiCall, Option<(Vec<u8>, Option<String>)>) {
+        self.api_download_query(account_id, path, &[], parent, client)
+            .await
+    }
+
+    /// A GET on one of e-Boekhouden's classic pages in the session of `account_id`: the session's cookies with
+    /// those of the classic host. Logged like any call. `None` when there was no answer, or no session.
+    pub async fn api_classic(
+        &self,
+        account_id: Uuid,
+        page: &str,
+        query: &[(String, String)],
+        parent: Option<u64>,
+        client: &str,
+    ) -> (ApiCall, Option<crate::ebapi::ClassicPage>) {
+        let path = format!("bh/{page}");
+        let key = self
+            .sessions
+            .read()
+            .unwrap()
+            .get(&account_id)
+            .filter(|s| !s.expired)
+            .map(|s| s.key.clone());
+        match self.session_cookies(account_id, &path) {
+            Err(refused) => {
+                let (call, label) = *refused;
+                self.log_call(&call, account_id, label, parent, client, false);
+                (call, None)
+            }
+            Ok((mut cookies, label)) => {
+                if let Some(classic) = key.and_then(|k| self.jar.cookies(&classic_key(&k)).ok()) {
+                    cookies.extend(classic);
+                }
+                let (call, answer) = crate::ebapi::in_lane(
+                    account_id,
+                    self.client.classic_get(page, query, &cookies),
+                )
+                .await;
+                self.log_call(&call, account_id, label, parent, client, true);
+                (call, answer)
+            }
+        }
+    }
+
+    /// As `api_download`, for a file that is asked for by a query (`?clId=`).
+    pub async fn api_download_query(
+        &self,
+        account_id: Uuid,
+        path: &str,
+        query: &[(String, String)],
+        parent: Option<u64>,
+        client: &str,
+    ) -> (ApiCall, Option<(Vec<u8>, Option<String>)>) {
         match self.session_cookies(account_id, path) {
             Err(refused) => {
                 let (call, label) = *refused;
@@ -377,7 +448,9 @@ impl AppState {
                 (call, None)
             }
             Ok((cookies, label)) => {
-                let (call, file) = self.client.download(&cookies, path).await;
+                let (call, file) =
+                    crate::ebapi::in_lane(account_id, self.client.download(&cookies, path, query))
+                        .await;
                 if matches!(call.status, 300..=399 | 401) {
                     self.mark_expired(account_id);
                 }
@@ -410,7 +483,11 @@ impl AppState {
             None => (not_signed_in(&path, &[], &label), false),
             Some(cookies) => {
                 self.note_use(account_id);
-                let call = self.client.hub(&cookies, hub, target, argument).await;
+                let call = crate::ebapi::in_lane(
+                    account_id,
+                    self.client.hub(&cookies, hub, target, argument),
+                )
+                .await;
                 if call.status == 401 {
                     self.mark_expired(account_id);
                 }
@@ -441,6 +518,81 @@ impl AppState {
         parent: Option<u64>,
         client: &str,
     ) -> ApiCall {
+        // A session e-Boekhouden dropped earlier: one sign-in before the call, so it does not fail on it.
+        if self.is_expired(account_id) {
+            self.revive(account_id).await;
+        }
+        let call = self
+            .api_send_once(account_id, method, path, query, body, parent, client)
+            .await;
+        // e-Boekhouden dropped the session on this very call. A read is asked again after one sign-in; a change
+        // is never sent twice by EB MCP, whatever the answer was.
+        if method == "GET"
+            && matches!(call.status, 300..=399 | 401)
+            && self.revive(account_id).await
+        {
+            return self
+                .api_send_once(account_id, method, path, query, body, parent, client)
+                .await;
+        }
+        call
+    }
+
+    fn is_expired(&self, account_id: Uuid) -> bool {
+        self.sessions
+            .read()
+            .unwrap()
+            .get(&account_id)
+            .is_some_and(|s| s.expired)
+    }
+
+    /// Signs an account in again after e-Boekhouden dropped its session, so several AI workers go on working
+    /// instead of each failing with "Niet ingelogd" (Sherin, 2026-12-07). `true` when the account is signed in
+    /// again.
+    ///
+    /// Only for a session that expired: an account the user signed out, or that never signed in, stays theirs to
+    /// start. One sign-in at a time per account (signin.rs refuses a second while one runs, and every call that
+    /// comes meanwhile waits for that same one), and one try per `REVIVE_EVERY`.
+    async fn revive(&self, account_id: Uuid) -> bool {
+        if !self.is_expired(account_id) || self.is_updating() {
+            return false;
+        }
+        // Listening starts first, so the end of a sign-in that is about to finish is heard.
+        let ended = self.signins.end_of(account_id, REVIVE_WAIT);
+        let running = self.signins.state_of(account_id).0;
+        if !running {
+            {
+                let mut revived = self.revived.lock().unwrap_or_else(|e| e.into_inner());
+                if revived
+                    .get(&account_id)
+                    .is_some_and(|at| at.elapsed() < REVIVE_EVERY)
+                {
+                    return false;
+                }
+                revived.insert(account_id, Instant::now());
+            }
+            log::info!(
+                "sessie verlopen {}: EB MCP logt één keer zelf opnieuw in",
+                self.label_of(account_id)
+            );
+            if !self.start_sign_in(account_id) {
+                return false;
+            }
+        }
+        matches!(ended.await, Some(event) if event.step == crate::signin::Step::Done)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn api_send_once(
+        &self,
+        account_id: Uuid,
+        method: &'static str,
+        path: &str,
+        query: &[(String, String)],
+        body: Option<&serde_json::Value>,
+        parent: Option<u64>,
+        client: &str,
+    ) -> ApiCall {
         let session = self.sessions.read().unwrap().get(&account_id).cloned();
         let label = session
             .as_ref()
@@ -459,7 +611,11 @@ impl AppState {
                 }
                 Ok(cookies) => {
                     self.note_use(account_id);
-                    let call = self.client.send(&cookies, method, path, query, body).await;
+                    let call = crate::ebapi::in_lane(
+                        account_id,
+                        self.client.send(&cookies, method, path, query, body),
+                    )
+                    .await;
                     // Only these mean "not signed in". A 403 is a part this account may not see.
                     if matches!(call.status, 300..=399 | 401) {
                         self.mark_expired(account_id);
@@ -507,7 +663,7 @@ impl AppState {
                 }
                 Ok(cookies) => {
                     self.note_use(account_id);
-                    let call = self.client.auth(&cookies).await;
+                    let call = crate::ebapi::in_lane(account_id, self.client.auth(&cookies)).await;
                     if matches!(call.status, 300..=399 | 401) {
                         self.mark_expired(account_id);
                     }
@@ -553,7 +709,8 @@ impl AppState {
         let Ok(cookies) = self.jar.cookies(&session.key) else {
             return KeepAlive::NoSession;
         };
-        let (call, renewed) = self.client.auth_keeping(&cookies).await;
+        let (call, renewed) =
+            crate::ebapi::in_lane(account_id, self.client.auth_keeping(&cookies)).await;
         if crate::ebapi::valid_session(&call) {
             // Signed out or signed in again while the check was under way: those cookies are not this
             // session's any more.
@@ -661,6 +818,11 @@ impl AppState {
     }
 }
 
+/// Where the jar keeps the classic host's cookies of the session under `key`.
+pub fn classic_key(key: &str) -> String {
+    format!("{key}#classic")
+}
+
 fn not_signed_in(path: &str, query: &[(String, String)], label: &str) -> ApiCall {
     ApiCall {
         method: "GET",
@@ -739,7 +901,11 @@ mod tests {
         assert_eq!(state.session_count(), 1);
         assert!(state.sign_out(id, "test"));
         assert_eq!(state.session_count(), 0);
-        assert_eq!(*jar.signed_out.lock().unwrap(), vec!["eb-1".to_owned()]);
+        // The classic host's cookies of that session go with it.
+        assert_eq!(
+            *jar.signed_out.lock().unwrap(),
+            vec!["eb-1".to_owned(), "eb-1#classic".to_owned()]
+        );
     }
 
     #[test]
@@ -765,6 +931,100 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![b]
         );
+    }
+
+    /// e-Boekhouden drops a session while workers read: EB MCP signs in once, the read that hit it is asked again,
+    /// a change is not, and a second expiry soon after is left to the user.
+    #[tokio::test]
+    async fn an_expired_session_is_signed_in_again_once_and_a_read_is_repeated() {
+        use crate::signin::{SigninEvent, Step};
+        use axum::http::{HeaderMap, StatusCode};
+        // The old session's cookie is refused; the new one is taken.
+        let judge = |headers: HeaderMap| async move {
+            let cookie = headers
+                .get("cookie")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_owned();
+            if cookie.contains("nieuw") {
+                (StatusCode::OK, "[1]")
+            } else {
+                (StatusCode::UNAUTHORIZED, "")
+            }
+        };
+        let app = axum::Router::new()
+            .route("/v1/api/lezen", axum::routing::get(judge))
+            .route("/v1/api/boeken", axum::routing::post(judge));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let jar = Arc::new(FakeJar::default());
+        jar.put("oud", vec![("auth-token".into(), "oud".into())]);
+        let state = Arc::new(state_with(jar, &format!("http://{addr}/v1/api/")));
+        let id = Uuid::new_v4();
+        state.add_session(id, "A", "oud");
+
+        // Stands in for the sign-in: it works while `works` is set, and counts how often it was started.
+        let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let works = Arc::new(AtomicBool::new(true));
+        let (weak, count, ok) = (Arc::downgrade(&state), started.clone(), works.clone());
+        state.on_sign_in(move |id| {
+            count.fetch_add(1, Ordering::SeqCst);
+            let state = weak.upgrade().unwrap();
+            let step = if ok.load(Ordering::SeqCst) {
+                state.jar_put("nieuw", vec![("auth-token".into(), "nieuw".into())]);
+                state.add_session(id, "A", "nieuw");
+                Step::Done
+            } else {
+                Step::Failed
+            };
+            // After the caller listens, as a real sign-in ends some time after it started.
+            tokio::spawn(async move {
+                tokio::task::yield_now().await;
+                state.signins.end_for_test(SigninEvent {
+                    account_id: id,
+                    step,
+                    message: None,
+                });
+            });
+        });
+
+        // The read meets the dropped session, EB MCP signs in and asks again: the caller gets the answer.
+        let call = state.api_get(id, "lezen", &[], None, "test").await;
+        assert_eq!(call.status, 200, "{:?}", call.error);
+        assert_eq!(started.load(Ordering::SeqCst), 1);
+        assert!(!state.sessions()[0].expired);
+
+        // A change that meets a dropped session is not sent a second time.
+        state.jar_put("nieuw", vec![("auth-token".into(), "oud".into())]);
+        let call = state
+            .api_send(id, "POST", "boeken", &[], None, None, "test")
+            .await;
+        assert_eq!(call.status, 401);
+        assert!(state.sessions()[0].expired);
+        assert_eq!(
+            started.load(Ordering::SeqCst),
+            1,
+            "no sign-in after a change"
+        );
+
+        // Expired again within ten minutes: no second sign-in by itself, the call says so.
+        let call = state.api_get(id, "lezen", &[], None, "test").await;
+        assert!(call.error.unwrap().starts_with("Niet ingelogd bij"));
+        assert_eq!(started.load(Ordering::SeqCst), 1);
+
+        // Later it may try again; a sign-in that fails leaves the call failing, without a loop.
+        state.revived.lock().unwrap().clear();
+        works.store(false, Ordering::SeqCst);
+        let call = state.api_get(id, "lezen", &[], None, "test").await;
+        assert!(call.error.unwrap().starts_with("Niet ingelogd bij"));
+        assert_eq!(started.load(Ordering::SeqCst), 2);
+
+        // An account the user signed out is theirs to sign in: nothing starts by itself.
+        state.sign_out(id, "test");
+        let call = state.api_get(id, "lezen", &[], None, "test").await;
+        assert!(call.error.unwrap().starts_with("Niet ingelogd bij"));
+        assert_eq!(started.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
@@ -964,7 +1224,11 @@ mod tests {
         let id = Uuid::new_v4();
         state.add_session(id, "A", "eb-1");
         state.add_session(id, "A", "eb-2");
-        assert_eq!(*jar.signed_out.lock().unwrap(), vec!["eb-1".to_owned()]);
+        // The old session goes with the classic host's cookies it had.
+        assert_eq!(
+            *jar.signed_out.lock().unwrap(),
+            vec!["eb-1".to_owned(), "eb-1#classic".to_owned()]
+        );
         assert_eq!(state.session_count(), 1);
     }
 }

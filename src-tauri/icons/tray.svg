@@ -1,4 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="44" height="44" viewBox="0 0 22 22">
-<rect x="2.5" y="5" width="12" height="9" rx="2.5" fill="none" stroke="#000" stroke-width="1.6"/>
-<rect x="7" y="9" width="12" height="9" rx="2.5" fill="#000"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 18 18">
+<!-- Menu bar template image, state niet-ingelogd. 18 grid: halves only, whole pixels at @2x. -->
+<path d="M5 1.5 H13 A4 4 0 0 1 17 5.5 V9.5 A4 4 0 0 1 13 13.5 H8.5 L3.5 17 L4.5 13.2 A4 4 0 0 1 1 9.5 V5.5 A4 4 0 0 1 5 1.5 Z M5 3 H13 A2.5 2.5 0 0 1 15.5 5.5 V9.5 A2.5 2.5 0 0 1 13 12 H5 A2.5 2.5 0 0 1 2.5 9.5 V5.5 A2.5 2.5 0 0 1 5 3 Z" fill="#000000" fill-rule="evenodd"/>
+<path d="M13.65 5.04 A4 4 0 1 0 13.65 9.96 L12.47 9.04 A2.5 2.5 0 1 1 12.47 5.96 Z" fill="#000000"/>
+<path d="M4.5 5.5 H9.5 V7 H4.5 Z M4.5 8 H9.5 V9.5 H4.5 Z" fill="#000000"/>
 </svg>

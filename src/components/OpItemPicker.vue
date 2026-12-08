@@ -122,13 +122,14 @@ const errorText = computed(() => {
 
 <style scoped>
 .picker { display: flex; flex-direction: column; min-width: 0; }
-.state { margin: 0; display: flex; align-items: center; gap: 8px; padding: 12px; border-radius: 12px; background: var(--sunken); font-size: 12px; color: var(--muted); }
+.state { margin: 0; display: flex; align-items: center; gap: 8px; padding: 12px; border-radius: 12px; background: var(--group); font-size: 12px; color: var(--muted); }
 .spinner { box-sizing: border-box; width: 12px; height: 12px; border-radius: 50%; border: 1.5px solid var(--line); border-top-color: var(--label); animation: spin 800ms linear infinite; }
 .notice { display: flex; flex-direction: column; gap: 10px; padding: 12px; border-radius: 12px; background: var(--warn-soft); color: var(--warn); font-size: 12px; line-height: 17px; }
 .notice-text { display: flex; gap: 8px; align-items: flex-start; }
 .notice-text :deep(svg) { flex: none; margin-top: 1px; }
 .notice-actions { display: flex; gap: 8px; }
-.box { display: flex; flex-direction: column; gap: 6px; padding: 8px; border-radius: 12px; background: var(--sunken); box-shadow: inset 0 0 0 0.5px var(--line); }
+/* A grey card without an edge; the search field in it is white. */
+.box { display: flex; flex-direction: column; gap: 6px; padding: 8px; border-radius: 12px; background: var(--group); }
 .search { position: relative; display: block; }
 .search-icon { position: absolute; left: 9px; top: 6.5px; color: var(--muted); pointer-events: none; }
 .field {

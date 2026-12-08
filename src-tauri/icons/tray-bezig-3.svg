@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 18 18">
+<!-- State bezig, animation frame 3 of 3, 400 ms each. -->
+<defs>
+<mask id="tm" maskUnits="userSpaceOnUse" x="0" y="0" width="18" height="18">
+<rect width="18" height="18" fill="#fff"/>
+<path d="M4.25 7.5 A1.25 1.25 0 1 0 6.75 7.5 A1.25 1.25 0 1 0 4.25 7.5 Z M7.75 7.5 A1.25 1.25 0 1 0 10.25 7.5 A1.25 1.25 0 1 0 7.75 7.5 Z M11.25 7.5 A1.25 1.25 0 1 0 13.75 7.5 A1.25 1.25 0 1 0 11.25 7.5 Z " fill="#000"/>
+</mask>
+</defs>
+<path d="M5 1.5 H13 A4 4 0 0 1 17 5.5 V9.5 A4 4 0 0 1 13 13.5 H8.5 L3.5 17 L4.5 13.2 A4 4 0 0 1 1 9.5 V5.5 A4 4 0 0 1 5 1.5 Z" fill="#000000" mask="url(#tm)"/>
+<path d="M4.25 7.5 A1.25 1.25 0 1 0 6.75 7.5 A1.25 1.25 0 1 0 4.25 7.5 Z" fill="#000000" opacity="0.45"/>
+<path d="M7.75 7.5 A1.25 1.25 0 1 0 10.25 7.5 A1.25 1.25 0 1 0 7.75 7.5 Z" fill="#000000" opacity="0.45"/>
+</svg>

@@ -173,7 +173,7 @@ function bar(part: number, of: number): string {
         </div>
         <div class="legend">
           <span><i class="sw eb" />e-Boekhouden</span><span><i class="sw mcp" />MCP</span><span><i class="sw err" />Fouten</span>
-          <Transition name="fade"><span v-if="live"><i class="sw limit" />Rem {{ LIMIT_PER_MINUTE }} per minuut</span></Transition>
+          <Transition name="fade"><span v-if="live"><i class="sw limit" />Rem {{ LIMIT_PER_MINUTE }} per minuut per account</span></Transition>
         </div>
         <div class="chart" @mouseleave="hover = null">
           <span v-for="v in gridLines" :key="v" class="grid-line" :style="{ bottom: `${(v / top) * 100}%` }"><span>{{ v }}</span></span>
@@ -260,7 +260,8 @@ function bar(part: number, of: number): string {
 .tile { padding: 12px 14px; display: flex; flex-direction: column; gap: 3px; min-width: 0; transition: background-color 150ms ease; }
 .tile.bad { background: var(--danger-soft); }
 .tile.bad .tile-label, .tile.bad .tile-sub, .tile.bad .tile-value { color: var(--danger); }
-.tile-label { font-size: 11px; color: var(--muted); }
+/* Three levels in a tile: the label, the number, the detail under it. */
+.tile-label { font-size: 11px; font-weight: 500; color: var(--label); }
 .tile-value { display: flex; align-items: flex-end; justify-content: space-between; gap: 10px; min-width: 0; font-size: 24px; line-height: 30px; font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .tile-number { flex: none; display: inline-flex; align-items: baseline; gap: 4px; }
 .tile-unit { font-size: 13px; line-height: 18px; font-weight: 500; color: var(--muted); }
@@ -272,7 +273,7 @@ function bar(part: number, of: number): string {
 .card { padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .card h2 { font-size: 13px; font-weight: 700; }
 .card-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-.seg { display: inline-flex; padding: 2px; border-radius: 999px; background: var(--subtle); }
+.seg { display: inline-flex; padding: 2px; border-radius: 999px; background: var(--seg-track); }
 .seg button { height: 22px; padding: 0 10px; border: 0; border-radius: 999px; background: transparent; font-size: 12px; transition: background-color 180ms var(--ease), box-shadow 180ms var(--ease); }
 .seg button:not(.on):hover { background: var(--hover); }
 .notice { font-size: 12px; color: var(--muted); }
@@ -282,15 +283,15 @@ function bar(part: number, of: number): string {
 .legend { display: flex; flex-wrap: wrap; gap: 12px; font-size: 11px; color: var(--label); }
 .legend span { display: flex; align-items: center; gap: 5px; }
 .sw { width: 9px; height: 9px; border-radius: 2px; display: inline-block; }
-.sw.eb { background: #0a84ff; }
-.sw.mcp { background: #af52de; }
-.sw.err { background: #d93025; }
-.sw.limit { width: 12px; height: 0; border-top: 2px dashed #ff9f0a; border-radius: 0; }
+.sw.eb { background: var(--chart-eb); }
+.sw.mcp { background: var(--chart-mcp); }
+.sw.err { background: var(--chart-err); }
+.sw.limit { width: 12px; height: 0; border-top: 2px dashed var(--chart-limit); border-radius: 0; }
 .chart { position: relative; height: 180px; margin-left: 24px; }
-.grid-line { position: absolute; left: 0; right: 0; height: 1px; background: var(--line-soft); }
+.grid-line { position: absolute; left: 0; right: 0; height: 1px; background: var(--chart-grid); }
 .grid-line span { position: absolute; left: -24px; top: -7px; width: 18px; text-align: right; font-size: 10px; color: var(--muted); }
 /* Only the line in the chart: the legend's swatch has the same class and must stay in its row. */
-.chart > .limit { position: absolute; left: 0; right: 0; border-top: 2px dashed #ff9f0a; opacity: 0.8; }
+.chart > .limit { position: absolute; left: 0; right: 0; border-top: 2px dashed var(--chart-limit); opacity: 0.8; }
 .bars { position: absolute; inset: 0; display: flex; align-items: flex-end; gap: 2px; }
 .col { flex: 1; height: 100%; display: flex; flex-direction: column; justify-content: flex-end; transition: opacity 150ms ease; }
 .col > span { transition: height 200ms var(--ease); }
@@ -298,9 +299,9 @@ function bar(part: number, of: number): string {
 .bars.wide { gap: 6px; }
 .bars.wide .col > span:first-child { border-radius: 3px 3px 0 0; }
 .col.dim { opacity: 0.5; }
-.seg-eb { background: #0a84ff; }
-.seg-mcp { background: #af52de; }
-.seg-err { background: #d93025; border-radius: 2px 2px 0 0; }
+.seg-eb { background: var(--chart-eb); }
+.seg-mcp { background: var(--chart-mcp); }
+.seg-err { background: var(--chart-err); border-radius: 2px 2px 0 0; }
 .tip {
   position: absolute; bottom: calc(100% + 6px); transform: translateX(-50%); width: 170px; padding: 7px 9px; border-radius: 9px; font-size: 11px; line-height: 15px; pointer-events: none;
   background: var(--glass-pop); -webkit-backdrop-filter: blur(30px); backdrop-filter: blur(30px); box-shadow: var(--pop-shadow); animation: tip 150ms ease both; animation-delay: 300ms;
@@ -312,30 +313,38 @@ function bar(part: number, of: number): string {
 .bar-row { display: grid; grid-template-columns: minmax(0, 1.2fr) 1fr 40px; gap: 8px; align-items: center; font-size: 12px; }
 .bar-label { display: flex; flex-direction: column; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .bar-label small { font-size: 10px; color: var(--muted); }
-.track { position: relative; height: 6px; border-radius: 3px; background: var(--sunken); }
+.track { position: relative; height: 6px; border-radius: 3px; background: var(--track); }
 .fill { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 3px; }
-.fill.mcp { background: #af52de; }
-.fill.eb { background: #0a84ff; }
+.fill.mcp { background: var(--chart-mcp); }
+.fill.eb { background: var(--chart-eb); }
 .num { text-align: right; font-variant-numeric: tabular-nums; font-size: 12px; }
 .ep { display: grid; grid-template-columns: minmax(0, 1fr) 54px 64px 140px 50px 64px; gap: 10px; align-items: center; min-height: 26px; padding: 0 6px; margin: 0 -6px; border-radius: 6px; transition: background-color 150ms ease; }
 .ep:not(.head):hover { background: var(--hover); }
 .ep.head { min-height: 22px; font-size: 11px; font-weight: 600; color: var(--label); }
 .ep.bad { background: var(--danger-soft); }
+/* Inset hairlines between the rows, as a grouped list in System Settings has them. They sit in the middle of the
+   card's 10 px gap and step aside while a row next to them is hovered or marked. */
+.ep:not(.head) { position: relative; }
+.ep:not(.head) + .ep::before {
+  content: ''; position: absolute; left: 6px; right: 6px; top: -5.25px; height: 0.5px; background: var(--line-soft);
+  pointer-events: none; transition: opacity 150ms ease;
+}
+.ep:not(.head):hover::before, .ep:not(.head):hover + .ep::before, .ep.bad::before, .ep.bad + .ep::before { opacity: 0; }
 .path { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 12px; }
 .right { text-align: right; }
 .p95 { display: flex; align-items: center; gap: 6px; }
 .p95 .track { flex: 1; height: 8px; }
-.p95-bar { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 4px; background: #0a84ff; opacity: 0.35; }
-.p95-bar.slow { background: #ff9f0a; }
+.p95-bar { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 4px; background: var(--chart-eb); opacity: 0.7; }
+.p95-bar.slow { background: var(--chart-limit); }
 .avg { position: absolute; top: -2px; width: 3px; height: 12px; border-radius: 2px; background: var(--text); }
 .p95 .num { width: 52px; }
 .badtext { color: var(--danger); font-weight: 500; }
 .muted { color: var(--muted); }
 .small { font-size: 11px; }
 .status-bar { display: flex; gap: 2px; height: 10px; border-radius: 5px; overflow: hidden; }
-.status-bar .ok { background: #28a745; }
-.status-bar .warn { background: #ff9f0a; }
-.status-bar .bad { background: #d93025; }
+.status-bar .ok { background: var(--success-solid); }
+.status-bar .warn { background: var(--chart-limit); }
+.status-bar .bad { background: var(--chart-err); }
 .status-bar .off { background: var(--off); }
 .status-legend { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 12px; color: var(--label); }
 @container dash (max-width: 760px) {

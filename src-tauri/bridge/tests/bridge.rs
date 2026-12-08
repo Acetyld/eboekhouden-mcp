@@ -346,6 +346,144 @@ async fn says_to_start_eb_mcp_when_there_is_no_token() {
     std::fs::remove_dir_all(&home).unwrap();
 }
 
+/// How long a step of a conversation with the bridge may take. Far more than it needs: a step that takes this
+/// long hangs, and the test then fails and says where, in place of holding up the whole run for good.
+const STEP: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// What a test knows when a step hangs: what its mock server was asked, and which bridge it talks to.
+///
+/// `seen` holds the method of each request as it came in and again when its answer was handed to the HTTP layer,
+/// and each line the test read. `bridge` is the bridge's process id and the file it writes its own steps to
+/// (`EB_MCP_BRIDGE_TRACE`). A step that hangs prints all of it (`stuck`): the bridge, the server and the test each
+/// wait on another, and without this a hang does not say which of them stopped.
+#[derive(Clone, Default)]
+struct Trace {
+    seen: Arc<Mutex<Vec<String>>>,
+    bridge: Arc<Mutex<Option<(u32, PathBuf)>>>,
+}
+
+fn note(trace: &Trace, what: impl Into<String>) {
+    trace.seen.lock().unwrap().push(what.into());
+}
+
+/// Starts the bridge with its own steps traced to a file, and remembers it for `stuck`.
+fn start_traced(command: &mut Command, trace: &Trace) -> tokio::process::Child {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let file = std::env::temp_dir().join(format!(
+        "eb-mcp-bridge-steps-{}-{}.txt",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_file(&file);
+    let child = command
+        .env("EB_MCP_BRIDGE_TRACE", &file)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    *trace.bridge.lock().unwrap() = child.id().map(|pid| (pid, file));
+    child
+}
+
+/// The output of a diagnostic command, or why there is none. Never fails the test by itself.
+fn run(program: &str, args: &[&str]) -> String {
+    match std::process::Command::new(program).args(args).output() {
+        Ok(output) => String::from_utf8_lossy(&output.stdout).into_owned(),
+        Err(e) => format!("({program} did not run: {e})"),
+    }
+}
+
+/// Everything known about a hang, for the failure message: the mock server's side, the bridge's own steps, what
+/// each thread of the bridge waits in, and the pipes and connections of the bridge and of this test process. The
+/// last two show a bridge that holds another bridge's pipe (two bridges started at the same moment can inherit
+/// each other's), which was seen in the one hang that was caught (2026-12-03).
+fn stuck(trace: &Trace) -> String {
+    let mut report = format!("The mock server saw: {:?}", trace.seen.lock().unwrap());
+    let Some((pid, file)) = trace.bridge.lock().unwrap().clone() else {
+        return report;
+    };
+    // The bridge writes its steps every few seconds; a step that hung for `STEP` is in the file.
+    let steps = std::fs::read_to_string(&file)
+        .unwrap_or_else(|e| format!("(no steps in {}: {e})", file.display()));
+    report += &format!("\n\nThe bridge (pid {pid}) noted these steps:\n{steps}");
+    if cfg!(unix) {
+        let open = |pid: u32| {
+            run("lsof", &["-nP", "-p", &pid.to_string()])
+                .lines()
+                .filter(|l| l.contains("PIPE") || l.contains("TCP"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        report += &format!("\n\nPipes and connections of the bridge:\n{}", open(pid));
+        report += &format!(
+            "\n\nPipes and connections of this test process (pid {}):\n{}",
+            std::process::id(),
+            open(std::process::id())
+        );
+    }
+    if cfg!(target_os = "macos") {
+        // What each thread waits in: the last part of `sample`, which counts the frames at the top of the stacks.
+        let sampled = run("sample", &[&pid.to_string(), "1"]);
+        let tops = sampled
+            .split("Sort by top of stack")
+            .nth(1)
+            .and_then(|rest| rest.split("Binary Images").next())
+            .unwrap_or("(no sample)");
+        report += &format!("\n\nWhere the bridge's threads wait:{tops}");
+    }
+    report
+}
+
+/// `step`, or a failure that names it and shows `trace` when it does not end within `STEP`.
+async fn within<T>(what: &str, trace: &Trace, step: impl std::future::Future<Output = T>) -> T {
+    match tokio::time::timeout(STEP, step).await {
+        Ok(done) => done,
+        Err(_) => panic!(
+            "no {what} within {} s: the bridge or the test hangs here. {}",
+            STEP.as_secs(),
+            stuck(trace)
+        ),
+    }
+}
+
+/// The next line the bridge writes.
+#[track_caller]
+fn line<'a>(
+    out: &'a mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    trace: &'a Trace,
+) -> impl std::future::Future<Output = String> + 'a {
+    let at = std::panic::Location::caller();
+    async move {
+        let line = within(
+            &format!("line from the bridge (asked at line {})", at.line()),
+            trace,
+            out.next_line(),
+        )
+        .await
+        .unwrap()
+        .expect("the bridge closed its output");
+        note(
+            trace,
+            format!("test read: {}", line.chars().take(60).collect::<String>()),
+        );
+        line
+    }
+}
+
+/// Waits for the bridge to stop after its input was closed.
+async fn ended(child: &mut tokio::process::Child, trace: &Trace) {
+    within(
+        "end of the bridge after its input closed",
+        trace,
+        child.wait(),
+    )
+    .await
+    .unwrap();
+    // The steps of a bridge that ended well are of no use to anyone.
+    if let Some((_, file)) = trace.bridge.lock().unwrap().take() {
+        let _ = std::fs::remove_file(file);
+    }
+}
+
 /// A tool call that waits (for the user's approval in EB MCP) sends progress events and answers much later; a
 /// request sent after it must get its answer first, and the progress must reach the client before the answer.
 #[tokio::test]
@@ -353,12 +491,14 @@ async fn a_waiting_call_holds_up_nothing_and_its_progress_comes_through_at_once(
     use axum::body::Body;
     let bridged = Arc::new(Mutex::new(Vec::<String>::new()));
     let seen = bridged.clone();
+    let trace = Trace::default();
+    let traced = trace.clone();
     let (release, released) = tokio::sync::oneshot::channel::<()>();
     let released = Arc::new(tokio::sync::Mutex::new(Some(released)));
     let app = Router::new().route(
         "/mcp",
         post(move |headers: HeaderMap, body: String| {
-            let (seen, released) = (seen.clone(), released.clone());
+            let (seen, released, trace) = (seen.clone(), released.clone(), traced.clone());
             async move {
                 seen.lock().unwrap().push(
                     headers
@@ -369,7 +509,10 @@ async fn a_waiting_call_holds_up_nothing_and_its_progress_comes_through_at_once(
                 );
                 let message: serde_json::Value = serde_json::from_str(&body).unwrap();
                 let id = message["id"].clone();
+                let asked = format!("{} {id}", message["method"].as_str().unwrap_or("(answer)"));
+                note(&trace, format!("server got: {asked}"));
                 let sse = |body: Body| {
+                    note(&trace, format!("server answers: {asked}"));
                     axum::response::Response::builder()
                         .header("content-type", "text/event-stream")
                         .header("mcp-session-id", "s-1")
@@ -408,40 +551,41 @@ async fn a_waiting_call_holds_up_nothing_and_its_progress_comes_through_at_once(
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let url = format!("http://127.0.0.1:{}/mcp", addr.port());
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_eb-mcp-bridge"))
-        .args(["--url", &url])
-        .env("EB_MCP_TOKEN", "t0k3n")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = start_traced(
+        Command::new(env!("CARGO_BIN_EXE_eb-mcp-bridge"))
+            .args(["--url", &url])
+            .env("EB_MCP_TOKEN", "t0k3n")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped()),
+        &trace,
+    );
     let mut stdin = child.stdin.take().unwrap();
     let mut out = BufReader::new(child.stdout.take().unwrap()).lines();
     stdin
         .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n")
         .await
         .unwrap();
-    assert!(out.next_line().await.unwrap().unwrap().contains("\"id\":1"));
+    assert!(line(&mut out, &trace).await.contains("\"id\":1"));
     stdin
         .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"mutatie_toevoegen\"}}\n")
         .await
         .unwrap();
-    let progress = out.next_line().await.unwrap().unwrap();
+    let progress = line(&mut out, &trace).await;
     assert!(progress.contains("notifications/progress"), "{progress}");
     stdin
         .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}\n")
         .await
         .unwrap();
-    let list = out.next_line().await.unwrap().unwrap();
+    let list = line(&mut out, &trace).await;
     assert!(
         list.contains("\"id\":3"),
         "the later request is not held up: {list}"
     );
     release.send(()).unwrap();
-    let call = out.next_line().await.unwrap().unwrap();
+    let call = line(&mut out, &trace).await;
     assert!(call.contains("\"id\":2"), "{call}");
     drop(stdin);
-    child.wait().await.unwrap();
+    ended(&mut child, &trace).await;
     assert!(
         bridged.lock().unwrap().iter().all(|h| h == "1"),
         "every request says it comes through the bridge"
@@ -453,12 +597,19 @@ async fn a_waiting_call_holds_up_nothing_and_its_progress_comes_through_at_once(
 #[tokio::test]
 async fn a_call_whose_stream_ends_without_its_answer_is_answered_by_the_bridge() {
     use axum::body::Body;
+    let trace = Trace::default();
+    let traced = trace.clone();
     let app = Router::new().route(
         "/mcp",
-        post(move |body: String| async move {
+        post(move |body: String| {
+            let trace = traced.clone();
+            async move {
             let message: serde_json::Value = serde_json::from_str(&body).unwrap();
             let id = message["id"].clone();
+            let asked = format!("{} {id}", message["method"].as_str().unwrap_or("(answer)"));
+            note(&trace, format!("server got: {asked}"));
             let sse = |body: String| {
+                note(&trace, format!("server answers: {asked}"));
                 axum::response::Response::builder()
                     .header("content-type", "text/event-stream")
                     .header("mcp-session-id", "s-1")
@@ -480,10 +631,14 @@ async fn a_call_whose_stream_ends_without_its_answer_is_answered_by_the_bridge()
                     serde_json::json!({"jsonrpc": "2.0", "id": id, "result": {"tools": []}})
                 )),
                 // The client's answer to a request of EB MCP: accepted, with nothing in return.
-                None => axum::response::Response::builder()
-                    .status(202)
-                    .body(Body::empty())
-                    .unwrap(),
+                None => {
+                    note(&trace, format!("server answers: {asked}"));
+                    axum::response::Response::builder()
+                        .status(202)
+                        .body(Body::empty())
+                        .unwrap()
+                }
+            }
             }
         }),
     );
@@ -492,28 +647,28 @@ async fn a_call_whose_stream_ends_without_its_answer_is_answered_by_the_bridge()
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let url = format!("http://127.0.0.1:{}/mcp", addr.port());
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_eb-mcp-bridge"))
-        .args(["--url", &url])
-        .env("EB_MCP_TOKEN", "t0k3n")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = start_traced(
+        Command::new(env!("CARGO_BIN_EXE_eb-mcp-bridge"))
+            .args(["--url", &url])
+            .env("EB_MCP_TOKEN", "t0k3n")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped()),
+        &trace,
+    );
     let mut stdin = child.stdin.take().unwrap();
     let mut out = BufReader::new(child.stdout.take().unwrap()).lines();
     stdin
         .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n")
         .await
         .unwrap();
-    assert!(out.next_line().await.unwrap().unwrap().contains("\"id\":1"));
+    assert!(line(&mut out, &trace).await.contains("\"id\":1"));
     stdin
         .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"mutatie_toevoegen\"}}\n")
         .await
         .unwrap();
-    let progress = out.next_line().await.unwrap().unwrap();
+    let progress = line(&mut out, &trace).await;
     assert!(progress.contains("notifications/progress"), "{progress}");
-    let cut: serde_json::Value =
-        serde_json::from_str(&out.next_line().await.unwrap().unwrap()).unwrap();
+    let cut: serde_json::Value = serde_json::from_str(&line(&mut out, &trace).await).unwrap();
     assert_eq!(cut["id"], 2);
     let message = cut["error"]["message"].as_str().unwrap();
     assert!(
@@ -527,15 +682,18 @@ async fn a_call_whose_stream_ends_without_its_answer_is_answered_by_the_bridge()
         .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{}}\n{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}\n")
         .await
         .unwrap();
-    let list = out.next_line().await.unwrap().unwrap();
+    let list = line(&mut out, &trace).await;
     assert!(
         list.contains("\"id\":3") && list.contains("tools"),
         "{list}"
     );
     drop(stdin);
-    child.wait().await.unwrap();
+    ended(&mut child, &trace).await;
     assert!(
-        out.next_line().await.unwrap().is_none(),
+        within("the end of the bridge's output", &trace, out.next_line())
+            .await
+            .unwrap()
+            .is_none(),
         "nothing more was written"
     );
 }

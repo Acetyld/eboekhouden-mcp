@@ -142,8 +142,12 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
           <Avatar :label="account.label" :size="30" :muted="!account.session || account.session.expired" />
           <span class="stack">
             <span class="title">{{ account.label }}</span>
-            <span class="sub" :class="{ bad: account.session?.expired }">{{ line(account) }}</span>
-            <span v-if="sessionLine(account)" class="sub">{{ sessionLine(account) }}</span>
+            <!-- One line in every state, so every row is as high as the next. A long administration shortens; how long
+                 the session runs always stays readable. -->
+            <span class="sub" :class="{ bad: account.session?.expired }" :title="sessionLine(account) ? `${line(account)} · ${sessionLine(account)}` : line(account)">
+              <span class="sub-text">{{ line(account) }}</span>
+              <span v-if="sessionLine(account)" class="sub-age">· {{ sessionLine(account) }}</span>
+            </span>
           </span>
           <button v-if="busy(account)" type="button" class="btn small ghost" @click="cancelSignIn(account.id)">Annuleren</button>
           <button v-else-if="account.session && !account.session.expired" type="button" class="btn small" @click="signOut(account.id)">Uitloggen</button>
@@ -229,10 +233,12 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
 .account { border-radius: 10px; transition: background-color 150ms ease; }
 .account:hover, .account.busy { background: var(--hover); }
 .account.expired { background: var(--danger-soft); }
-.account-row { display: flex; align-items: center; gap: 10px; padding: 6px 8px; }
+.account-row { box-sizing: border-box; min-height: 46px; display: flex; align-items: center; gap: 10px; padding: 6px 8px; }
 .stack { display: flex; flex-direction: column; gap: 1px; flex: 1; min-width: 0; }
 .title { display: flex; align-items: center; gap: 6px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.sub { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sub { display: flex; gap: 3px; min-width: 0; font-size: 11px; line-height: 14px; color: var(--muted); white-space: nowrap; }
+.sub-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.sub-age { flex: none; }
 .sub.bad { color: var(--danger); }
 .inline { padding: 0 10px 10px 48px; display: flex; flex-direction: column; gap: 6px; }
 .close { align-self: flex-end; }

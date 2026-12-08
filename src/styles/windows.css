@@ -16,6 +16,25 @@
 :root[data-platform='windows'] .btn { border-radius: 4px; height: 32px; padding: 0 12px; font-size: 14px; }
 :root[data-platform='windows'] .btn.small { height: 26px; font-size: 12px; }
 :root[data-platform='windows'] .group { border-radius: 8px; }
+/* Fluent's card is a layer lighter than the content with a thin stroke, not the grey wash of the macOS model
+   (tokens.css), so Windows keeps its own card. */
+:root[data-platform='windows'] {
+  --group: rgba(255, 255, 255, 0.72);
+  --group-edge: 0 0 0 0.5px rgba(0, 0, 0, 0.08), 0 1px 2px rgba(0, 0, 0, 0.04);
+  --group-hover: rgba(0, 0, 0, 0.045);
+  /* The window is Mica on Windows: the shell stays a translucent wash over it, not the opaque white of macOS. */
+  --glass-window: rgba(246, 246, 248, 0.86);
+  --field-bg: rgba(255, 255, 255, 0.92);
+}
+@media (prefers-color-scheme: dark) {
+  :root[data-platform='windows'] {
+    --group: rgba(255, 255, 255, 0.055);
+    --group-edge: 0 0 0 0.5px rgba(255, 255, 255, 0.08);
+    --group-hover: rgba(255, 255, 255, 0.08);
+    --glass-window: rgba(30, 30, 33, 0.84);
+    --field-bg: rgba(255, 255, 255, 0.07);
+  }
+}
 :root[data-platform='windows'] input:not([type='checkbox']),
 :root[data-platform='windows'] select { border-radius: 4px !important; }
 :root[data-platform='windows'] input:not([type='checkbox']):focus {

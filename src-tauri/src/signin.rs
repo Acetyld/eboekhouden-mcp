@@ -477,7 +477,7 @@ async fn run(
     } else {
         page
     };
-    let login = state
+    let mut login = state
         .client
         .login_submit(
             page,
@@ -499,6 +499,7 @@ async fn run(
     if cancel.load(Ordering::SeqCst) {
         return (Step::Cancelled, None);
     }
+    let classic = std::mem::take(&mut login.classic);
     let cookies = match login.outcome {
         Login::Session(cookies) => cookies,
         Login::Refused(message) => return (Step::Failed, Some(message)),
@@ -541,6 +542,8 @@ async fn run(
 
     let key = format!("api-{}-{}", account_id.simple(), now_ms());
     state.jar_put(&key, cookies);
+    // The classic host's own cookies, for the few classic pages a tool opens (state.rs, `api_classic`).
+    state.jar_put(&crate::state::classic_key(&key), classic);
     state.add_session(account_id, &account.label, &key);
     signins.trace(account_id, "Ingelogd; sessie staat alleen in het geheugen");
 

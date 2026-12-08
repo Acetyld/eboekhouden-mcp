@@ -1,7 +1,8 @@
 //! Calls to e-Boekhouden's internal API (`/v1/api/...`), GET only, with the
-//! session's cookies, a shared rate limit and back-off after errors.
+//! session's cookies, a rate limit per account and a shared back-off after errors.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -15,13 +16,17 @@ pub const API_BASE: &str = "https://secure20.e-boekhouden.nl/v1/api/";
 /// 60 starts a minute (Sherin's trial of 0.2.0, 2026-11-11: with the earlier 30 a tool that changes something was
 /// refused on its own reads; it reads a handful of things first). e-Boekhouden's own pages make more calls than
 /// this per page. Shown as the limit line on the Dashboard (LIMIT_PER_MINUTE in DashboardView.vue).
+/// Both count per account (`in_lane`): each administration is a user of its own at e-Boekhouden, so several AI
+/// workers in different administrations do not use up one another's minute (Sherin, 2026-12-07).
 const PER_MINUTE: usize = 60;
 const AT_ONCE: usize = 2;
 const BACKOFF_START: Duration = Duration::from_secs(2);
 const BACKOFF_MAX: Duration = Duration::from_secs(300);
 const TIMEOUT: Duration = Duration::from_secs(30);
-/// How long a call may wait for its turn under the rate limit before it gives up (Sherin, 2026-11-06).
-const QUEUE_WAIT: Duration = Duration::from_secs(10);
+/// How long a call that reads may wait for its turn under the rate limit before it gives up. Long enough for a
+/// few workers in one administration to take turns instead of failing (it was 10 s until 2026-12-07), and under
+/// the minute after which some AI clients give up on a tool call.
+const QUEUE_WAIT: Duration = Duration::from_secs(45);
 /// A change was approved by the user: it waits out a full window rather than fail on EB MCP's own limit.
 const CHANGE_WAIT: Duration = Duration::from_secs(75);
 
@@ -297,11 +302,12 @@ impl EbClient {
         &self,
         cookies: &[(String, String)],
         path: &str,
+        query: &[(String, String)],
     ) -> (ApiCall, Option<(Vec<u8>, Option<String>)>) {
         let mut call = ApiCall {
             method: "GET",
             path: path.to_owned(),
-            query: Vec::new(),
+            query: query.to_vec(),
             status: 0,
             duration_ms: 0,
             bytes: 0,
@@ -309,7 +315,7 @@ impl EbClient {
             json: None,
             error: None,
         };
-        let url = match self.url(path, &[]) {
+        let url = match self.url(path, query) {
             Ok(url) => url,
             Err(e) => {
                 call.error = Some(e);
@@ -574,6 +580,7 @@ impl EbClient {
             calls: Vec::new(),
             notes: Vec::new(),
             outcome: Login::Error(String::new()),
+            classic: Vec::new(),
         };
         let fetched = Instant::now();
         let page_url = self.classic.join("inloggen.asp").expect("login page URL");
@@ -686,6 +693,13 @@ impl EbClient {
             cookies.push(cookie);
         }
         run.outcome = classic_outcome(call.status, &answer.body, &page_body, &cookies);
+        if matches!(run.outcome, Login::Session(_)) {
+            run.classic = cookies
+                .iter()
+                .filter(|c| !c.shared && c.name != "auth-token")
+                .map(|c| (c.name.clone(), c.value.clone()))
+                .collect();
+        }
         if !matches!(run.outcome, Login::Session(_)) {
             let new = new_on_page(&answer.body, &page_body, username);
             if !new.is_empty() {
@@ -698,6 +712,46 @@ impl EbClient {
         }
         run.calls.push(call);
         run
+    }
+
+    /// `GET <classic>/<page>?<query>` with these cookies, as the browser does when the web app shows a classic
+    /// page in a frame. Never retried and no redirect is followed: some of these pages act when they load.
+    pub async fn classic_get(
+        &self,
+        page: &str,
+        query: &[(String, String)],
+        cookies: &[(String, String)],
+    ) -> (ApiCall, Option<ClassicPage>) {
+        let named = !page.is_empty()
+            && page.ends_with(".asp")
+            && page
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.'))
+            && !page.contains("..");
+        let url = named.then(|| self.classic.join(page).ok()).flatten();
+        let Some(mut url) = url else {
+            let call = ApiCall {
+                method: "GET",
+                path: format!("bh/{page}"),
+                query: query.to_vec(),
+                status: 0,
+                duration_ms: 0,
+                bytes: 0,
+                rows: None,
+                json: None,
+                error: Some("Ongeldig pad".into()),
+            };
+            return (call, None);
+        };
+        if !query.is_empty() {
+            url.query_pairs_mut().extend_pairs(query);
+        }
+        let (call, answer) = self.classic_call("GET", url, None, cookies).await;
+        let page = answer.map(|a| ClassicPage {
+            body: a.body,
+            location: a.location,
+        });
+        (call, page)
     }
 
     /// One request to the classic pages, as a browser would send it. The answer's body and cookies come back
@@ -929,6 +983,31 @@ pub struct LoginRun {
     pub calls: Vec<ApiCall>,
     pub notes: Vec<String>,
     pub outcome: Login,
+    /// After a sign-in: the cookies of the classic host only (its ASP session, its server name). The API never
+    /// gets them; a classic page that acts for the session does (`classic_get`). Never logged or shown.
+    pub classic: Vec<(String, String)>,
+}
+
+/// A classic page as `classic_get` read it.
+#[derive(Debug, PartialEq)]
+pub struct ClassicPage {
+    pub body: String,
+    /// Where the page sends the browser on, when it does; a signed-out session is sent to the login page.
+    pub location: Option<String>,
+}
+
+impl ClassicPage {
+    /// Whether this is the login page, or the way to it: the classic session is gone.
+    pub fn asks_login(&self) -> bool {
+        let to_login = self
+            .location
+            .as_deref()
+            .is_some_and(|l| l.to_lowercase().contains("inloggen"));
+        // The password field by its name anywhere in the page, however many fields come before it.
+        to_login
+            || self.body.to_lowercase().contains("txtwachtwoord")
+            || page_title(&self.body).is_some_and(|t| t.to_lowercase().starts_with("inloggen"))
+    }
 }
 
 /// The login page as `login_page` fetched it, for `login_submit`.
@@ -1290,7 +1369,7 @@ enum Busy {
 impl Busy {
     fn message(&self) -> String {
         match self {
-            Busy::RateLimit => "Te veel aanroepen tegelijk: EB MCP houdt e-Boekhouden rustig (60 per minuut). Probeer het over een minuut opnieuw.".into(),
+            Busy::RateLimit => "Te veel aanroepen tegelijk voor dit account: EB MCP houdt e-Boekhouden rustig (60 per minuut per account) en de aanroep heeft al op zijn beurt gewacht. Wacht een minuut en probeer het dan opnieuw; een aanroep die leest mag je herhalen.".into(),
             Busy::Paused(left) => format!(
                 "e-Boekhouden gaf net fouten, dus EB MCP wacht nog {} met nieuwe aanroepen. Probeer het daarna opnieuw.",
                 wait_text(*left)
@@ -1310,14 +1389,31 @@ fn wait_text(wait: Duration) -> String {
     }
 }
 
-/// 60 starts per minute, 2 at a time, and a growing pause after errors.
+tokio::task_local! {
+    /// The account whose calls the running task makes: its lane under the rate limit (`in_lane`).
+    static LANE: uuid::Uuid;
+}
+
+/// Runs `calls` in the lane of `account`: its calls to e-Boekhouden count against that account's own minute and its
+/// own places at a time. Calls made outside any lane (a sign-in, which has no account's session yet) share one lane.
+pub async fn in_lane<T>(account: uuid::Uuid, calls: impl Future<Output = T>) -> T {
+    LANE.scope(account, calls).await
+}
+
+/// 60 starts per minute and 2 at a time per account, and one growing pause after errors for all of them: an error
+/// says something about e-Boekhouden, not about one account.
 struct Limiter {
-    slots: Semaphore,
+    lanes: std::sync::Mutex<HashMap<uuid::Uuid, Arc<Lane>>>,
     state: Mutex<LimiterState>,
 }
 
+/// One account's share: its places at a time and when its calls of the last minute started.
+struct Lane {
+    slots: Arc<Semaphore>,
+    starts: Mutex<VecDeque<TokioInstant>>,
+}
+
 struct LimiterState {
-    starts: VecDeque<TokioInstant>,
     failures: u32,
     paused_until: Option<TokioInstant>,
 }
@@ -1325,18 +1421,35 @@ struct LimiterState {
 impl Limiter {
     fn new() -> Self {
         Self {
-            slots: Semaphore::new(AT_ONCE),
+            lanes: Default::default(),
             state: Mutex::new(LimiterState {
-                starts: VecDeque::new(),
                 failures: 0,
                 paused_until: None,
             }),
         }
     }
 
+    /// The lane of the account the running task works for (`in_lane`), made on its first call.
+    fn lane(&self) -> Arc<Lane> {
+        let account = LANE
+            .try_with(|id| *id)
+            .unwrap_or_else(|_| uuid::Uuid::nil());
+        let mut lanes = self.lanes.lock().unwrap_or_else(|e| e.into_inner());
+        lanes
+            .entry(account)
+            .or_insert_with(|| {
+                Arc::new(Lane {
+                    slots: Arc::new(Semaphore::new(AT_ONCE)),
+                    starts: Mutex::new(VecDeque::new()),
+                })
+            })
+            .clone()
+    }
+
     /// A place under the limit, or why none came free within `patience`.
-    async fn acquire(&self, patience: Duration) -> Result<tokio::sync::SemaphorePermit<'_>, Busy> {
-        if let Ok(permit) = tokio::time::timeout(patience, self.wait_for_turn()).await {
+    async fn acquire(&self, patience: Duration) -> Result<tokio::sync::OwnedSemaphorePermit, Busy> {
+        let lane = self.lane();
+        if let Ok(permit) = tokio::time::timeout(patience, self.wait_for_turn(&lane)).await {
             return Ok(permit);
         }
         let state = self.state.lock().await;
@@ -1347,26 +1460,33 @@ impl Limiter {
         })
     }
 
-    async fn wait_for_turn(&self) -> tokio::sync::SemaphorePermit<'_> {
-        let permit = self.slots.acquire().await.expect("limiter closed");
+    async fn wait_for_turn(&self, lane: &Lane) -> tokio::sync::OwnedSemaphorePermit {
+        let permit = lane
+            .slots
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("limiter closed");
         loop {
             let wait = {
-                let mut state = self.state.lock().await;
                 let now = TokioInstant::now();
-                while state
-                    .starts
+                let pause = {
+                    let state = self.state.lock().await;
+                    state.paused_until.filter(|t| *t > now).map(|t| t - now)
+                };
+                let mut starts = lane.starts.lock().await;
+                while starts
                     .front()
                     .is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(60))
                 {
-                    state.starts.pop_front();
+                    starts.pop_front();
                 }
-                let pause = state.paused_until.filter(|t| *t > now).map(|t| t - now);
-                let window = (state.starts.len() >= PER_MINUTE)
-                    .then(|| Duration::from_secs(60) - now.duration_since(state.starts[0]));
+                let window = (starts.len() >= PER_MINUTE)
+                    .then(|| Duration::from_secs(60) - now.duration_since(starts[0]));
                 match pause.max(window) {
                     Some(wait) => wait,
                     None => {
-                        state.starts.push_back(now);
+                        starts.push_back(now);
                         return permit;
                     }
                 }
@@ -1599,16 +1719,71 @@ mod tests {
             assert!(limiter.acquire(QUEUE_WAIT).await.is_ok());
         }
         assert!(start.elapsed() < Duration::from_secs(1));
-        // The next one over the limit waits at most 10 s for a place, then gives up instead of hanging for the rest of the minute.
+        // The next one over the limit waits 45 s for a place, then gives up instead of hanging for the rest of the minute.
         assert_eq!(
             limiter.acquire(QUEUE_WAIT).await.err(),
             Some(Busy::RateLimit)
         );
         let waited = start.elapsed();
         assert!(
-            waited >= Duration::from_secs(10) && waited < Duration::from_secs(11),
+            waited >= Duration::from_secs(45) && waited < Duration::from_secs(46),
             "{waited:?}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn each_account_has_its_own_minute_and_they_share_the_pause() {
+        let limiter = Limiter::new();
+        let (one, two) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let start = tokio::time::Instant::now();
+        in_lane(one, async {
+            for _ in 0..PER_MINUTE {
+                assert!(limiter.acquire(QUEUE_WAIT).await.is_ok());
+            }
+        })
+        .await;
+        // The first account's minute is full; the second starts at once.
+        in_lane(two, async {
+            for _ in 0..PER_MINUTE {
+                assert!(limiter.acquire(QUEUE_WAIT).await.is_ok());
+            }
+        })
+        .await;
+        assert!(start.elapsed() < Duration::from_secs(1));
+        // A call that waits gets its turn when the minute has passed, instead of an error.
+        let waited = tokio::time::Instant::now();
+        assert!(
+            in_lane(one, limiter.acquire(Duration::from_secs(75)))
+                .await
+                .is_ok()
+        );
+        assert!(waited.elapsed() >= Duration::from_secs(59));
+        // At most two at a time per account: a third waits for a place, another account does not.
+        tokio::time::advance(Duration::from_secs(61)).await;
+        let held = in_lane(one, async {
+            (
+                limiter.acquire(QUEUE_WAIT).await.unwrap(),
+                limiter.acquire(QUEUE_WAIT).await.unwrap(),
+            )
+        })
+        .await;
+        assert_eq!(
+            in_lane(one, limiter.acquire(Duration::from_secs(1)))
+                .await
+                .err(),
+            Some(Busy::RateLimit)
+        );
+        assert!(
+            in_lane(two, limiter.acquire(Duration::from_secs(1)))
+                .await
+                .is_ok()
+        );
+        drop(held);
+        // An error from e-Boekhouden pauses every account.
+        limiter.failed(Some(Duration::from_secs(6))).await;
+        let paused = tokio::time::Instant::now();
+        assert!(in_lane(two, limiter.acquire(QUEUE_WAIT)).await.is_ok());
+        assert!(paused.elapsed() >= Duration::from_secs(6));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1628,7 +1803,7 @@ mod tests {
             panic!("the call should give up because of the pause")
         };
         assert!(
-            left > Duration::from_secs(100) && left <= Duration::from_secs(110),
+            left > Duration::from_secs(70) && left <= Duration::from_secs(75),
             "{left:?}"
         );
     }
@@ -1686,6 +1861,38 @@ mod tests {
         assert!(not_yet.error.is_some());
     }
 
+    #[test]
+    fn a_classic_page_that_is_the_login_page_or_leads_to_it_is_told() {
+        let page = |body: &str, location: Option<&str>| ClassicPage {
+            body: body.to_owned(),
+            location: location.map(str::to_owned),
+        };
+        assert!(page("", Some("inloggen.asp?msg=1")).asks_login());
+        assert!(page("<title>Inloggen | e-Boekhouden.nl</title>", None).asks_login());
+        let many: String = (0..20).map(|i| format!("<input name=\"f{i}\">")).collect();
+        assert!(page(&format!("{many}<input name=\"txtWachtwoord\">"), None).asks_login());
+        assert!(!page("<h2>VERZENDING VOLTOOID</h2>", None).asks_login());
+        assert!(!page("", None).asks_login());
+    }
+
+    #[tokio::test]
+    async fn a_classic_page_is_asked_by_name_only() {
+        let client = EbClient::new(&mock().await);
+        for bad in [
+            "",
+            "../v1/api/auth",
+            "mingz.asp?x=1",
+            "https://evil.example/a.asp",
+            "a/b.asp",
+            "mingz.php",
+        ] {
+            let (call, page) = client.classic_get(bad, &[], &[]).await;
+            assert_eq!(call.error.as_deref(), Some("Ongeldig pad"), "{bad}");
+            assert_eq!(call.status, 0, "{bad}");
+            assert!(page.is_none());
+        }
+    }
+
     #[tokio::test]
     async fn signs_in_through_the_classic_form_like_a_browser() {
         let client = EbClient::new(&mock().await);
@@ -1697,6 +1904,9 @@ mod tests {
             run.outcome,
             Login::Session(vec![("auth-token".into(), "jwt".into())])
         );
+        // Those are kept apart, for the classic pages only.
+        assert!(!run.classic.is_empty(), "{:?}", run.classic.len());
+        assert!(run.classic.iter().all(|(name, _)| name != "auth-token"));
         let paths: Vec<(&str, &str)> = run
             .calls
             .iter()

@@ -9,12 +9,16 @@
 //! Support/dev.sherin.ebmcp/token.json), readable by the user only. No Keychain,
 //! so no password prompt. A development build passes its dev token file with
 //! --token-file; EB_MCP_TOKEN overrides both (tests).
+//!
+//! EB_MCP_BRIDGE_TRACE=<file> makes the bridge keep its steps in memory and write them to that file every few
+//! seconds, for a bridge that hangs (`steps`). Only methods, ids, statuses and sizes: never a token or a body.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -27,9 +31,62 @@ const SESSION_HEADER: &str = "mcp-session-id";
 const BRIDGE_HEADER: &str = "x-eb-mcp-bridge";
 /// EB MCP's bundle identifier, the name of its config folder.
 const APP_ID: &str = "dev.sherin.ebmcp";
+/// The file the bridge writes its steps to, when set. Off unless someone looks for a hang.
+const TRACE_ENV: &str = "EB_MCP_BRIDGE_TRACE";
+/// How often the steps are written out. Often enough to show where a hang began, rare enough not to matter.
+const TRACE_EVERY: Duration = Duration::from_secs(3);
+
+/// The steps of this run, when `EB_MCP_BRIDGE_TRACE` asks for them: when the bridge started and what it did since.
+static STEPS: OnceLock<(Instant, Mutex<Vec<String>>)> = OnceLock::new();
+
+/// Notes one step, with the milliseconds since the start. Costs nothing when tracing is off: `what` is not even
+/// built. Kept in memory and written by a thread of its own (`trace_to`), so noting a step never waits on a file
+/// and changes the timing of what it describes as little as possible.
+fn step(what: impl FnOnce() -> String) {
+    if let Some((start, steps)) = STEPS.get() {
+        let line = format!("{:>6} ms  {}", start.elapsed().as_millis(), what());
+        steps.lock().unwrap_or_else(|e| e.into_inner()).push(line);
+    }
+}
+
+/// Starts tracing: the steps so far go to `file` every `TRACE_EVERY`, for as long as the bridge runs. The whole file
+/// is written again each time, so it is always complete up to a few seconds ago, also when the bridge hangs or is
+/// killed.
+fn trace_to(file: PathBuf) {
+    if STEPS.set((Instant::now(), Mutex::new(Vec::new()))).is_err() {
+        return;
+    }
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(TRACE_EVERY);
+            if let Some((_, steps)) = STEPS.get() {
+                let text = steps.lock().unwrap_or_else(|e| e.into_inner()).join("\n");
+                let _ = std::fs::write(&file, text);
+            }
+        }
+    });
+}
+
+/// What a line is, for the trace: its method and id, never its content.
+fn kind(message: Option<&Value>) -> String {
+    let Some(message) = message else {
+        return "(not JSON)".to_owned();
+    };
+    let method = message
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or("(answer)");
+    match message.get("id") {
+        Some(id) if !id.is_null() => format!("{method} {id}"),
+        _ => method.to_owned(),
+    }
+}
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
+    if let Some(file) = std::env::var_os(TRACE_ENV).filter(|f| !f.is_empty()) {
+        trace_to(PathBuf::from(file));
+    }
     let mut args = std::env::args().skip(1);
     let mut url = None;
     let mut token_file = None;
@@ -66,6 +123,7 @@ async fn main() -> ExitCode {
     let writer = tokio::spawn(async move {
         let mut stdout = tokio::io::stdout();
         while let Some(line) = lines_out.recv().await {
+            step(|| format!("out: writing a line of {} bytes", line.len()));
             if stdout
                 .write_all(format!("{line}\n").as_bytes())
                 .await
@@ -74,6 +132,7 @@ async fn main() -> ExitCode {
                 break;
             }
             let _ = stdout.flush().await;
+            step(|| "out: written".to_owned());
         }
     });
     let mut running = JoinSet::new();
@@ -85,6 +144,7 @@ async fn main() -> ExitCode {
             continue;
         }
         let message: Option<Value> = serde_json::from_str(&line).ok();
+        step(|| format!("in: {}", kind(message.as_ref())));
         // The id of a request, which gets an answer. The client's own answer to a request of EB MCP carries an
         // id too, but no method: nothing comes back for it, so it goes on as a notification does.
         let id = message
@@ -109,6 +169,7 @@ async fn main() -> ExitCode {
             forward.await;
         }
     }
+    step(|| "in: ended".to_owned());
     // The client closed stdin: what it asked still gets its answer before the bridge stops.
     while running.join_next().await.is_some() {}
     drop(out);
@@ -159,6 +220,7 @@ async fn forward(
         });
     }
     let before = shared.get();
+    step(|| format!("post for {id:?}"));
     let mut sent = link
         .post(&line, before.id.as_deref(), before.protocol.as_deref())
         .await;
@@ -176,6 +238,7 @@ async fn forward(
     }
     let mut answer = match sent {
         Err(()) => {
+            step(|| format!("no connection for {id:?}"));
             send_all(
                 &out,
                 error_for(
@@ -187,6 +250,17 @@ async fn forward(
         }
         Ok(answer) => answer,
     };
+    step(|| {
+        format!(
+            "headers for {id:?}: status {}, {}",
+            answer.status,
+            if answer.stream {
+                "a stream"
+            } else {
+                "one body"
+            }
+        )
+    });
     // The session comes from the answer to the initialize (and from `renew`): a late answer of a call that
     // waited minutes must not put back a session that was replaced meanwhile.
     if is_initialize && let Some(s) = answer.session.clone() {
@@ -230,6 +304,7 @@ async fn forward(
         // call still waits.
         let mut stream = EventStream::default();
         while let Some(chunk) = answer.chunk().await {
+            step(|| format!("piece for {id:?}: {} bytes", chunk.len()));
             stream.push(&chunk).into_iter().for_each(&mut emit);
         }
         stream.finish().into_iter().for_each(&mut emit);
@@ -239,6 +314,7 @@ async fn forward(
             emit(body.trim().to_owned());
         }
     }
+    step(|| format!("body ended for {id:?}, answered: {answered}"));
     // The body ended without the answer: EB MCP stopped or the connection broke while the call waited. The
     // client hears so at once, and not only when its own time runs out; a change that waited for approval is
     // not lost by it, so the client is told not to send it again.

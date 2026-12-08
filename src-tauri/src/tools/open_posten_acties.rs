@@ -1,10 +1,10 @@
-//! Open posten: reminders and dunning, postponing, writing off; and berichten and controleopdrachten.
+//! Open posten: reminders and dunning, postponing, writing off, settling two against each other; and berichten and controleopdrachten.
 //!
 //! The tools of this part live here, on their own router (`open_posten_acties_router`), which tools.rs adds to the
 //! server's. Each tool is named in one of the lists below, which the tool-list test in mcp.rs reads.
 //!
 //! Every request shape comes from e-Boekhouden's own web app (the public bundle): the open posten list and its
-//! aanmaning and afboek forms, the berichten pages and the controle-opdracht pages. Postponing an open post
+//! aanmaning and afboek forms and its verreken action, the berichten pages and the controle-opdracht pages. Postponing an open post
 //! ("Uitstellen") is not built: the web app opens an old ASP page for it (`bh/bh_openposten.asp?ACTION=UITSTELLEN`)
 //! instead of calling the API, so there is no request shape to follow.
 
@@ -15,10 +15,12 @@ mod built;
 mod tests;
 
 use built::{
-    Aanmaansjabloon, BerichtActie, Kant, Ontvanger, Post, Tegenrekening, aanmaning, accountant,
-    afboeken, afgeboekt, antwoord_onderwerp, berichten_actie, check_wanted, controle_aanvraag,
-    controle_beoordeling, field, find_posten, is_accountant, moment, pick_tegenrekening,
-    relatie_ids, rows, text, verzonden,
+    Aanmaansjabloon, Begunstigde, BerichtActie, Kant, Ontvanger, Post, TWEE_POSTEN, Tegenrekening,
+    aanmaning, accountant, afboeken, afgeboekt, antwoord_onderwerp, berichten_actie, betaalbestand,
+    betaalbestand_gemaakt, check_wanted, controle_aanvraag, controle_beoordeling, field,
+    find_posten, ing_verzending, is_accountant, moment, naar_ing, nog_zoals_voorgesteld,
+    pick_tegenrekening, relatie_ids, rows, text, verrekend, verrekenen, verrekening_onbekend,
+    verzonden,
 };
 
 /// The tools of this part that only read.
@@ -34,7 +36,9 @@ pub(super) const READS: &[&str] = &[
 #[cfg(test)]
 pub(super) const WRITES: &[&str] = &[
     "aanmaning_versturen",
+    "betaalbestand_maken",
     "openpost_afboeken",
+    "openposten_verrekenen",
     "bericht_gelezen",
     "bericht_archiveren",
     "bericht_versturen",
@@ -45,7 +49,9 @@ pub(super) const WRITES: &[&str] = &[
 #[cfg(test)]
 pub(super) const DESTRUCTIVE: &[&str] = &[
     "aanmaning_versturen",
+    "betaalbestand_maken",
     "openpost_afboeken",
+    "openposten_verrekenen",
     "bericht_versturen",
     "controleopdracht_aanvragen",
     "controleopdracht_beoordelen",
@@ -104,6 +110,34 @@ pub struct OpenpostAfboekenArgs {
     pub datum: Option<String>,
     /// Omschrijving van de boeking, hoogstens 50 tekens (standaard Betalingsverschil).
     pub omschrijving: Option<String>,
+    /// Naam van het account in EB MCP, zoals status hem noemt. Verplicht zodra er meer dan één account in EB MCP staat.
+    pub account: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct OpenpostenVerrekenenArgs {
+    /// debiteuren (te ontvangen, standaard) of crediteuren (te betalen).
+    pub soort: Option<Soort>,
+    /// Precies twee open posten van dezelfde relatie die tegen elkaar wegvallen, zoals een factuur en haar creditfactuur.
+    pub posten: Vec<OpenPostRef>,
+    /// true om ook te verrekenen als de twee openstaande bedragen niet helemaal tegen elkaar wegvallen (standaard niet). e-Boekhouden bepaalt dan zelf wat er open blijft.
+    pub verschil_toestaan: Option<bool>,
+    /// Naam van het account in EB MCP, zoals status hem noemt. Verplicht zodra er meer dan één account in EB MCP staat.
+    pub account: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct BetaalbestandMakenArgs {
+    /// De open posten van crediteuren die betaald moeten worden (uit open_posten met soort crediteuren), elk met iets te betalen.
+    pub posten: Vec<OpenPostRef>,
+    /// Het eigen IBAN waarvan betaald wordt. Standaard het IBAN dat e-Boekhouden bij de administratie heeft.
+    pub iban: Option<String>,
+    /// true om de betalingen als één afschrijving op het afschrift te laten komen (verplicht voor Mijn ING Zakelijk). Standaard niet, zoals in e-Boekhouden.
+    pub groeperen: Option<bool>,
+    /// true om het bestand direct na het maken via de bankkoppeling van e-Boekhouden naar de bank te sturen (alleen ING), zoals Betaalbestand direct naar de ING versturen. Standaard niet: dan wordt het alleen opgeslagen.
+    pub naar_bank: Option<bool>,
+    /// Map op deze computer om het bestand in te zetten, als volledig pad (standaard de map Downloads).
+    pub map: Option<String>,
     /// Naam van het account in EB MCP, zoals status hem noemt. Verplicht zodra er meer dan één account in EB MCP staat.
     pub account: Option<String>,
 }
@@ -251,19 +285,13 @@ impl EbMcp {
         Ok(all)
     }
 
-    /// The open posten asked for, each found in the open posten of its relatie (`openpost/gridtable/openpost`).
-    async fn opa_open_posten(
+    /// Every open post of each of these relaties (`openpost/gridtable/openpost`).
+    async fn opa_open_van(
         &self,
         run: &Run,
         kant: Kant,
-        wanted: &[OpenPostRef],
-    ) -> Result<Vec<Post>, String> {
-        let wanted: Vec<(String, u64)> = wanted
-            .iter()
-            .map(|p| (p.factuur.clone(), p.relatie_id))
-            .collect();
-        check_wanted(&wanted)?;
-        let relaties = relatie_ids(wanted.iter().map(|(_, id)| *id));
+        relaties: Vec<u64>,
+    ) -> Result<Vec<(u64, Vec<Post>)>, String> {
         let mut open = Vec::with_capacity(relaties.len());
         for relatie_id in relaties {
             let rows = self
@@ -282,6 +310,23 @@ impl EbMcp {
                 rows.iter().filter_map(Post::from_row).collect::<Vec<_>>(),
             ));
         }
+        Ok(open)
+    }
+
+    /// The open posten asked for, each found in the open posten of its relatie.
+    async fn opa_open_posten(
+        &self,
+        run: &Run,
+        kant: Kant,
+        wanted: &[OpenPostRef],
+    ) -> Result<Vec<Post>, String> {
+        let wanted: Vec<(String, u64)> = wanted
+            .iter()
+            .map(|p| (p.factuur.clone(), p.relatie_id))
+            .collect();
+        check_wanted(&wanted)?;
+        let relaties = relatie_ids(wanted.iter().map(|(_, id)| *id));
+        let open = self.opa_open_van(run, kant, relaties).await?;
         find_posten(&wanted, &open)
     }
 
@@ -481,6 +526,248 @@ impl EbMcp {
             this.approve(&run, TOOL, &built, true).await?;
             let answer = this.change(&run, "POST", "openpost/wegboeken", Some(&built.body)).await?;
             afgeboekt(&answer).map_err(Halt::Error)
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Twee open posten met elkaar verrekenen (wegstrepen), zoals De geselecteerde facturen met elkaar verrekenen op de open posten in e-Boekhouden: bedoeld voor een factuur en haar creditfactuur, die daarna allebei niet meer open staan, zodat er geen herinnering meer voor uitgaat. Geef precies twee open posten van dezelfde relatie (uit open_posten), de een nog te ontvangen en de ander nog terug te geven; meer posten verreken je per paar. Dit is iets anders dan openpost_afboeken: verrekenen schrijft niets af en boekt niets naar een kostenrekening, het streept twee posten tegen elkaar weg met twee memoriaalmutaties (omschrijving Verrekening) die e-Boekhouden zelf op vandaag dateert; afboeken boekt een openstaand bedrag naar een grootboekrekening zoals Betalingsverschillen. Vallen de twee bedragen niet helemaal tegen elkaar weg, dan weigert de tool, tenzij verschil_toestaan is meegegeven; e-Boekhouden bepaalt dan zelf wat er open blijft. Het antwoord geeft de twee mutatienummers (data.mutaties) en wat er per factuur daarna nog open staat (data.na_het_verrekenen). Is data.uitkomst onbekend, kijk dan eerst met open_posten en mutaties of de verrekening al is geboekt voordat je het opnieuw probeert. De gebruiker moet dit altijd goedkeuren in EB MCP en ziet daar per factuur de relatie en het openstaande bedrag, en het verschil. Vraagt de wijziging akkoord, dan komt er status wacht met een voorstel_id terug: de wijziging gaat door zodra de gebruiker in EB MCP goedkeurt, akkoord_status geeft later de uitkomst, en je kunt intussen verder met ander werk. Doe de aanroep dan niet opnieuw. Heeft de gebruiker wachten in de aanroep aangezet, dan blijft de aanroep eerst hooguit een paar minuten open en geeft hij de uitkomst zelf als de gebruiker in die tijd beslist.",
+        annotations(
+            title = "Open posten verrekenen",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false
+        )
+    )]
+    async fn openposten_verrekenen(
+        &self,
+        Parameters(args): Parameters<OpenpostenVerrekenenArgs>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        const TOOL: &str = "openposten_verrekenen";
+        let account = args.account.clone();
+        self.write_tool(&context, TOOL, account.as_deref(), args, "Open posten aangeboden om te verrekenen; data.uitkomst zegt of het is geboekt en data.mutaties geeft de mutatienummers", move |this, run, args| async move {
+            let kant = if matches!(args.soort, Some(Soort::Crediteuren)) { Kant::Crediteuren } else { Kant::Debiteuren };
+            // Checked before anything is read.
+            if args.posten.len() != 2 {
+                return Err(Halt::Error(TWEE_POSTEN.into()));
+            }
+            let posten = this.opa_open_posten(&run, kant, &args.posten).await?;
+            let built = verrekenen(kant, &posten, args.verschil_toestaan.unwrap_or(false))?;
+            this.approve(&run, TOOL, &built, true).await?;
+            // A payment or credit may have been booked on one of the two while the proposal waited.
+            let nu = this
+                .opa_open_posten(&run, kant, &args.posten)
+                .await
+                .map_err(|e| format!("{e}. Na het akkoord zijn de open posten opnieuw gelezen en dat lukte niet zo; er is niets verrekend"))?;
+            nog_zoals_voorgesteld(&posten, &nu)?;
+            if verrekenen(kant, &nu, args.verschil_toestaan.unwrap_or(false))?.body != built.body {
+                return Err(Halt::Error(
+                    "De open posten zijn veranderd terwijl het voorstel wachtte. Er is niets verrekend; bekijk open_posten en doe de aanroep opnieuw".into(),
+                ));
+            }
+            let answer = match this.change(&run, "POST", "openpost/verrekenen", Some(&built.body)).await {
+                Ok(answer) => Ok(answer),
+                Err(Halt::Error(e) | Halt::Refused(e)) if built::zeker_niet_gedaan(&e) => {
+                    return Err(Halt::Error(format!("{e}. Er is niets verrekend")));
+                }
+                // A timeout, a lost connection or a server error: the two mutaties may be booked all the same.
+                Err(Halt::Error(e) | Halt::Refused(e)) => Err(e),
+            };
+            // What is open afterwards is read back, so the answer says what e-Boekhouden really did. A failed
+            // read does not undo the verrekening, so it is reported as unknown and not as an error.
+            let relaties = relatie_ids(posten.iter().map(|p| p.relatie_id));
+            let open_na: Option<Vec<Post>> = this
+                .opa_open_van(&run, kant, relaties)
+                .await
+                .ok()
+                .map(|open| open.into_iter().flat_map(|(_, posts)| posts).collect());
+            Ok(match answer {
+                Ok(answer) => verrekend(&answer, &posten, open_na.as_deref()),
+                Err(error) => verrekening_onbekend(&error, &posten, open_na.as_deref()),
+            })
+        })
+        .await
+    }
+
+    /// What `betaalbestand_maken` reads: the open posten asked for, the IBAN of each relatie and the own IBAN.
+    async fn opa_betaalbestand(
+        &self,
+        run: &Run,
+        args: &BetaalbestandMakenArgs,
+    ) -> Result<(Built, f64), Halt> {
+        let posten = self
+            .opa_open_posten(run, Kant::Crediteuren, &args.posten)
+            .await?;
+        let mut begunstigden = Vec::new();
+        for id in relatie_ids(posten.iter().map(|p| p.relatie_id)) {
+            let relatie = self
+                .fetch(run, &format!("relatie/{id}"), Vec::new())
+                .await?;
+            begunstigden.push(Begunstigde::from_relatie(id, &relatie));
+        }
+        let eigen = match args
+            .iban
+            .as_deref()
+            .map(str::trim)
+            .filter(|i| !i.is_empty())
+        {
+            Some(iban) => iban.to_owned(),
+            None => self
+                .fetch(run, "administratie/iban", Vec::new())
+                .await?
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+        };
+        let naar_bank = args.naar_bank.unwrap_or(false);
+        if naar_bank {
+            // The page that sends to the bank lives on the classic site and needs its session. Asked for before
+            // anything is made, with the page the browser itself loads to keep that session alive.
+            let (call, page) = self
+                .state
+                .api_classic(
+                    run.account.id,
+                    "updatesessie.asp",
+                    &[],
+                    Some(run.id),
+                    &run.client,
+                )
+                .await;
+            let alive = page
+                .as_ref()
+                .is_some_and(|p| (200..300).contains(&call.status) && !p.asks_login());
+            if !alive {
+                return Err(Halt::Error(format!(
+                    "EB MCP heeft voor {} geen werkende sessie op de oude site van e-Boekhouden, en die is nodig om naar de bank te sturen. Log het account opnieuw in (inloggen) en doe de aanroep dan opnieuw, of laat naar_bank weg om alleen het bestand te maken. Er is niets gemaakt",
+                    run.account.label
+                )));
+            }
+        }
+        let built = betaalbestand(
+            &posten,
+            &begunstigden,
+            &eigen,
+            args.groeperen.unwrap_or(false),
+            naar_bank,
+        )?;
+        let totaal = built::round2(posten.iter().map(|p| built::round2(p.open)).sum());
+        Ok((built, totaal))
+    }
+
+    #[tool(
+        description = "Een SEPA-betaalbestand maken van open inkoopfacturen, zoals Betaalbestand maken bij de open posten (te betalen) in e-Boekhouden. Geef de open posten van crediteuren die betaald moeten worden (uit open_posten met soort crediteuren). e-Boekhouden maakt het bestand zelf: per factuur het openstaande bedrag naar het IBAN van de relatie, betaald van het eigen IBAN van de administratie (of iban). Een uitvoerdatum is er niet; die bepaalt e-Boekhouden. Heeft een relatie geen (geldig) IBAN, dan weigert de tool en noemt hij de relatie; er wordt niets stil overgeslagen. Een creditfactuur kan er niet in. Met groeperen komen de betalingen als één afschrijving op het afschrift (verplicht voor Mijn ING Zakelijk); die ene bankregel boek je later met mutatie_toevoegen als factuurbetaling_verstuurd met bankregel_id en alle facturen in betalingen. e-Boekhouden noteert bij elke factuur wanneer de betaalopdracht is gemaakt: open_posten geeft dat als lastBeDatum. Het bestand wordt op deze computer opgeslagen, standaard in de map Downloads, en het antwoord geeft het pad, het aantal betaalopdrachten en het totaal. Er wordt pas betaald als iemand het bestand bij de bank aanbiedt en daar goedkeurt. Met naar_bank stuurt EB MCP het bestand direct na het maken via de bankkoppeling van e-Boekhouden naar ING (zoals Betaalbestand direct naar de ING versturen; andere banken niet): het staat daar dan klaar om te signeren, en signeren doet de gebruiker zelf. data.naar_bank.uitkomst zegt verstuurd, niet_verstuurd of onbekend; bij onbekend kijkt de gebruiker eerst bij de bank, en bij niet_verstuurd is het bestand wel gemaakt, dus maak het niet opnieuw. Zonder naar_bank stuurt EB MCP het nergens heen. Is data.uitkomst onbekend, kijk dan eerst met open_posten (lastBeDatum) of het bestand is gemaakt voordat je het opnieuw probeert. Dit is een betaalopdracht: de gebruiker moet dit altijd goedkeuren in EB MCP en ziet daar elke factuur met de begunstigde, zijn IBAN en het bedrag, en het totaal. Vraagt de wijziging akkoord, dan komt er status wacht met een voorstel_id terug: de wijziging gaat door zodra de gebruiker in EB MCP goedkeurt, akkoord_status geeft later de uitkomst, en je kunt intussen verder met ander werk. Doe de aanroep dan niet opnieuw. Heeft de gebruiker wachten in de aanroep aangezet, dan blijft de aanroep eerst hooguit een paar minuten open en geeft hij de uitkomst zelf als de gebruiker in die tijd beslist.",
+        annotations(
+            title = "Betaalbestand maken",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn betaalbestand_maken(
+        &self,
+        Parameters(args): Parameters<BetaalbestandMakenArgs>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        const TOOL: &str = "betaalbestand_maken";
+        let account = args.account.clone();
+        self.write_tool(&context, TOOL, account.as_deref(), args, "Betaalbestand gemaakt; data.pad is waar het staat", move |this, run, args| async move {
+            // The folder is checked before anything is asked, so a wrong one never costs a made file.
+            let dir = download_dir(args.map.as_deref())?;
+            let (built, totaal) = this.opa_betaalbestand(&run, &args).await?;
+            this.approve(&run, TOOL, &built, true).await?;
+            // The approval may have waited: an amount, an IBAN or the own IBAN may have changed since, and the
+            // user approved the payments as they were shown.
+            let (nu, _) = this.opa_betaalbestand(&run, &args).await.map_err(|e| match e {
+                Halt::Error(e) | Halt::Refused(e) => Halt::Error(format!("{e}. Na het akkoord is alles opnieuw gelezen; er is geen betaalbestand gemaakt")),
+            })?;
+            if nu.body != built.body || nu.lines != built.lines {
+                return Err(Halt::Error(
+                    "De open posten of een IBAN zijn veranderd terwijl het voorstel wachtte. Er is geen betaalbestand gemaakt; bekijk open_posten en doe de aanroep opnieuw".into(),
+                ));
+            }
+            let query = vec![("isCreditFactuur".to_owned(), "false".to_owned())];
+            let onbekend = |why: &str| json!({
+                "uitkomst": "onbekend",
+                "voor_de_gebruiker": "Of het betaalbestand is gemaakt, is niet zeker. Kijk bij de open posten (te betalen) of er bij de facturen een betaalopdracht staat voordat je het opnieuw laat proberen.",
+                "let_op": format!("Of het betaalbestand is gemaakt, is niet zeker ({why}). Probeer het niet opnieuw voordat je met open_posten (soort crediteuren, kolom lastBeDatum) hebt gekeken of er bij deze facturen een betaalopdracht staat, en vertel de gebruiker dat de uitkomst onbekend is."),
+            });
+            let answer = match this.change_query(&run, "POST", "openpost/export/betaalbestand", &query, Some(&built.body)).await {
+                Ok(answer) => answer,
+                Err(Halt::Error(e) | Halt::Refused(e)) if built::zeker_niet_gedaan(&e) => {
+                    return Err(Halt::Error(format!("e-Boekhouden heeft het betaalbestand niet gemaakt: {e}")));
+                }
+                Err(Halt::Error(e) | Halt::Refused(e)) => return Ok(onbekend(&e)),
+            };
+            let (file_id, aantal) = match betaalbestand_gemaakt(&answer) {
+                Ok(made) => made,
+                Err(e) if e == "onbekend" => return Ok(onbekend("e-Boekhouden gaf geen bestand terug")),
+                Err(e) => return Err(Halt::Error(e)),
+            };
+            // From here the file exists at e-Boekhouden: whatever happens with the download, the change is done.
+            let mut done = json!({"uitkomst": "gemaakt", "aantal": aantal});
+            if aantal == args.posten.len() as u64 {
+                done["totaal"] = json!(totaal);
+            } else {
+                // Fewer went in than were asked for: the total of the proposal is not the total of the file.
+                done["gevraagd"] = json!(args.posten.len());
+                done["let_op_aantal"] = json!(format!(
+                    "e-Boekhouden zette {aantal} van de {} facturen in het bestand. Kijk met open_posten (lastBeDatum) welke erin zitten; het totaal van het voorstel geldt niet voor dit bestand.",
+                    args.posten.len()
+                ));
+            }
+            if let Some(bank) = built::field(&answer, "bankKoppel").and_then(Value::as_str).filter(|b| !b.is_empty()) {
+                done["bankkoppeling"] = json!(bank);
+            }
+            let manual = "Maak het bestand in e-Boekhouden niet opnieuw zonder te kijken: bij de facturen staat al een betaalopdracht (lastBeDatum in open_posten).";
+            let (call, file) = this
+                .state
+                .api_download_query(run.account.id, "openpost/export/betaalbestand/download", &[("clId".to_owned(), file_id.to_string())], Some(run.id), &run.client)
+                .await;
+            match file {
+                Some((bytes, header_name)) if call.ok() && !bytes.is_empty() => {
+                    let name = header_name
+                        .as_deref()
+                        .and_then(safe_name)
+                        .filter(|n| n.to_lowercase().ends_with(".xml"))
+                        .unwrap_or_else(|| format!("betaalbestand-{}.xml", dashed(today())));
+                    match write_new(&dir, &name, &bytes) {
+                        Ok(target) => {
+                            done["bestand"] = json!(target.file_name().map(|n| n.to_string_lossy().into_owned()));
+                            done["pad"] = json!(target.to_string_lossy());
+                            done["bytes"] = json!(bytes.len());
+                        }
+                        Err(e) => done["let_op"] = json!(format!("e-Boekhouden maakte het bestand, maar het is niet op te slaan in {}: {e}. {manual}", dir.display())),
+                    }
+                }
+                _ => done["let_op"] = json!(format!(
+                    "e-Boekhouden maakte het bestand, maar EB MCP kon het niet ophalen ({}). {manual}",
+                    call.error.unwrap_or_else(|| format!("status {}", call.status))
+                )),
+            }
+            if args.naar_bank.unwrap_or(false) {
+                done["naar_bank"] = match ing_verzending(&answer) {
+                    None => json!({
+                        "uitkomst": "niet_verstuurd",
+                        "let_op": "e-Boekhouden heeft voor dit IBAN geen ING-koppeling (of gaf de gegevens ervan niet terug), dus het bestand is niet naar een bank gestuurd. Het is wel gemaakt en opgeslagen: bied dat zelf bij de bank aan.",
+                    }),
+                    Some(query) => {
+                        // One request, never a second: loading this page is the sending.
+                        let (call, page) = this
+                            .state
+                            .api_classic(run.account.id, built::ING_PAGINA, &query, Some(run.id), &run.client)
+                            .await;
+                        naar_ing(
+                            call.status,
+                            page.as_ref().map(|p| p.body.as_str()),
+                            page.as_ref().is_some_and(|p| p.asks_login()),
+                            call.error.as_deref(),
+                        )
+                    }
+                };
+            }
+            Ok(done)
         })
         .await
     }

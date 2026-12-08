@@ -121,6 +121,10 @@ pub(super) struct Post {
     /// What is still open (`teOntvangen`; e-Boekhouden uses that name for crediteuren too).
     pub open: f64,
     pub vervaldatum: String,
+    /// The number of the invoice's mutatie (`mutNr`), which verrekenen sends along.
+    pub mut_nr: Option<u64>,
+    /// When a betaalopdracht was made for this invoice before (`lastBeDatum`); empty when never.
+    pub betaalopdracht: String,
 }
 
 impl Post {
@@ -140,6 +144,11 @@ impl Post {
             bedrag: number(row, "sBedrag"),
             open: number(row, "teOntvangen")?,
             vervaldatum: text(row, "vervaldatum"),
+            betaalopdracht: text(row, "lastBeDatum"),
+            mut_nr: field(row, "mutNr").and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+            }),
         })
     }
 
@@ -546,6 +555,502 @@ pub(super) fn afgeboekt(answer: &Value) -> Result<Value, String> {
     Ok(json!({"afgeboekt": gelukt, "fouten": fouten}))
 }
 
+/// `POST openpost/verrekenen`, as e-Boekhouden's open posten list sends it for "De geselecteerde facturen met
+/// elkaar verrekenen" (`bulkVerreken` in the public bundle): exactly two open posten, each by the invoice
+/// number, relatie and mutatie number of its grid row. There is no date in it: e-Boekhouden dates the two
+/// mutaties itself.
+///
+/// What e-Boekhouden does with two posten of one sign, of two relaties, or whose amounts do not cancel is not
+/// known from the bundle, so the first two are refused and the third only goes with `verschil_toestaan`.
+pub(super) fn verrekenen(
+    kant: Kant,
+    posten: &[Post],
+    verschil_toestaan: bool,
+) -> Result<Built, String> {
+    let [a, b] = posten else {
+        return Err(TWEE_POSTEN.into());
+    };
+    if a.relatie_id != b.relatie_id {
+        return Err(format!(
+            "Factuur {} en factuur {} zijn van verschillende relaties ({} en {}); EB MCP verrekent alleen twee open posten van dezelfde relatie",
+            a.factuur,
+            b.factuur,
+            known(&a.relatie),
+            known(&b.relatie)
+        ));
+    }
+    let (open_a, open_b) = (round2(a.open), round2(b.open));
+    if !open_a.is_finite() || !open_b.is_finite() || open_a * open_b >= 0.0 {
+        return Err(format!(
+            "Factuur {} (nog open {}) en factuur {} (nog open {}) vallen niet tegen elkaar weg: verrekenen kan alleen met een post die nog te ontvangen is en een die nog terug moet, zoals een factuur en haar creditfactuur",
+            a.factuur,
+            money(open_a),
+            b.factuur,
+            money(open_b)
+        ));
+    }
+    let verschil = round2(open_a + open_b);
+    if verschil != 0.0 && !verschil_toestaan {
+        return Err(format!(
+            "Factuur {} (nog open {}) en factuur {} (nog open {}) vallen niet helemaal tegen elkaar weg: het verschil is {}. Geef verschil_toestaan mee om toch te verrekenen; e-Boekhouden bepaalt dan zelf wat er open blijft",
+            a.factuur,
+            money(open_a),
+            b.factuur,
+            money(open_b),
+            money(verschil)
+        ));
+    }
+    let mut numbers = [0_u64; 2];
+    for (n, post) in posten.iter().enumerate() {
+        numbers[n] = post.mut_nr.ok_or_else(|| {
+            format!(
+                "e-Boekhouden gaf geen mutatienummer bij factuur {}; zonder dat nummer kan EB MCP niet verrekenen",
+                post.factuur
+            )
+        })?;
+    }
+    let mut lines = vec![line("Soort", kant.naam())];
+    for post in posten {
+        lines.push(line(&format!("Factuur {}", post.factuur), post.summary()));
+    }
+    lines.push(line("Verschil", money(verschil)));
+    lines.push(line(
+        "Gevolg",
+        if verschil == 0.0 {
+            "e-Boekhouden boekt twee memoriaalmutaties met de omschrijving Verrekening, één per factuur, op de datum van vandaag. De twee posten strepen tegen elkaar weg; er wordt niets afgeschreven."
+        } else {
+            "e-Boekhouden boekt mutaties met de omschrijving Verrekening op de datum van vandaag. Wat het bij een verschil precies boekt, bepaalt e-Boekhouden zelf."
+        },
+    ));
+    if verschil != 0.0 {
+        lines.push(line(
+            "Let op",
+            format!(
+                "de bedragen vallen niet helemaal tegen elkaar weg (verschil {}). e-Boekhouden bepaalt zelf wat er daarna nog open staat; EB MCP leest dat na het verrekenen terug",
+                money(verschil)
+            ),
+        ));
+    }
+    Ok(Built {
+        body: json!({
+            "CredDeb": if kant == Kant::Crediteuren { "C" } else { "D" },
+            "FactuurNummer1": a.factuur,
+            "RelatieId1": a.relatie_id,
+            "mutnummer1": numbers[0],
+            "FactuurNummer2": b.factuur,
+            "RelatieId2": b.relatie_id,
+            "mutnummer2": numbers[1],
+        }),
+        title: format!(
+            "Open posten verrekenen: factuur {} met {} van {}",
+            a.factuur,
+            b.factuur,
+            known(&a.relatie)
+        ),
+        lines,
+    })
+}
+
+/// The two open posten read again after the approval, next to how the proposal showed them. The user approved
+/// those amounts: a payment or a credit booked while the proposal waited changes what the verrekening does, so
+/// it does not go out then. `verrekenen` is asked again as well, so a difference that came up is refused too.
+pub(super) fn nog_zoals_voorgesteld(voorgesteld: &[Post], nu: &[Post]) -> Result<(), String> {
+    for post in voorgesteld {
+        let open = nu
+            .iter()
+            .find(|p| p.relatie_id == post.relatie_id && p.factuur == post.factuur)
+            .map(|p| round2(p.open));
+        if open != Some(round2(post.open)) {
+            return Err(format!(
+                "Factuur {} stond in het voorstel open voor {} en nu voor {}: de open posten zijn veranderd terwijl het voorstel wachtte. Er is niets verrekend; bekijk open_posten en doe de aanroep opnieuw",
+                post.factuur,
+                money(round2(post.open)),
+                open.map_or("niets meer".to_owned(), money)
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The refusal for any other number of open posten than two, as e-Boekhouden's own screen gives it.
+pub(super) const TWEE_POSTEN: &str = "Geef precies twee open posten: e-Boekhouden verrekent er twee met elkaar. Verreken meer posten per paar, in aparte aanroepen";
+
+/// What the history tells the user when nobody knows whether a verrekening was booked.
+const VERREKENING_ONBEKEND: &str = "Of de verrekening is geboekt, is niet zeker. Kijk bij de open posten en de mutaties van de relatie voordat je het opnieuw laat proberen.";
+
+/// What is still open of each of the two after a verrekening, from the open posten read again (`None`: that
+/// read failed). An invoice that is no longer in the list is open for nothing.
+fn nog_open_na(posten: &[Post], open_na: Option<&[Post]>) -> Vec<Value> {
+    posten
+        .iter()
+        .map(|post| {
+            let open = match open_na {
+                Some(open) => json!(
+                    open.iter()
+                        .find(|p| p.relatie_id == post.relatie_id && p.factuur == post.factuur)
+                        .map_or(0.0, |p| round2(p.open))
+                ),
+                None => json!("onbekend"),
+            };
+            json!({"factuur": post.factuur, "nog_open": open})
+        })
+        .collect()
+}
+
+/// The answer when `openpost/verrekenen` gave no answer that says what happened (`error`: a timeout, a lost
+/// connection, a server error): e-Boekhouden may have booked the two mutaties all the same, so this is an
+/// unknown outcome and never a plain error. What is open now is given with it, so the AI client can see whether
+/// the two amounts moved.
+pub(super) fn verrekening_onbekend(
+    error: &str,
+    posten: &[Post],
+    open_na: Option<&[Post]>,
+) -> Value {
+    json!({
+        "uitkomst": "onbekend",
+        "fout": error,
+        "na_het_verrekenen": nog_open_na(posten, open_na),
+        "let_op": format!("e-Boekhouden gaf geen bruikbaar antwoord op het verrekenen ({error}). De verrekening kan dus al geboekt zijn. Probeer het niet opnieuw voordat de open posten (open_posten, zie ook na_het_verrekenen) en de mutaties van de relatie zijn bekeken, en vertel de gebruiker dat de uitkomst onbekend is."),
+        "voor_de_gebruiker": VERREKENING_ONBEKEND,
+    })
+}
+
+/// What e-Boekhouden answered on `openpost/verrekenen`, with what is still open afterwards (`open_na`: the open
+/// posten of the relatie read again, or `None` when that read failed). An answer without both mutatie numbers is
+/// an unknown outcome, never a plain error: the two mutaties may have been booked, and booking them twice is
+/// worse than looking first.
+pub(super) fn verrekend(answer: &Value, posten: &[Post], open_na: Option<&[Post]>) -> Value {
+    let nog_open = nog_open_na(posten, open_na);
+    let (nr1, nr2) = (
+        text(answer, "mutatieNummer1"),
+        text(answer, "mutatieNummer2"),
+    );
+    // A number of 0 is no mutatie either.
+    let missing = |nr: &str| nr.is_empty() || nr.parse::<u64>() == Ok(0);
+    if missing(&nr1) || missing(&nr2) {
+        return json!({
+            "uitkomst": "onbekend",
+            "antwoord_van_e_boekhouden": answer,
+            "na_het_verrekenen": nog_open,
+            "let_op": "e-Boekhouden nam de opdracht aan maar gaf geen twee mutatienummers terug. De verrekening kan dus al geboekt zijn. Probeer het niet opnieuw voordat de open posten (open_posten) en de mutaties van de relatie zijn bekeken, en vertel de gebruiker dat de uitkomst onbekend is.",
+            "voor_de_gebruiker": VERREKENING_ONBEKEND,
+        });
+    }
+    // The bundle does not say which of the two mutaties belongs to which invoice, so they are not paired here.
+    let number = |nr: String| nr.parse::<u64>().map_or(json!(nr), |n| json!(n));
+    let mutaties = json!([number(nr1), number(nr2)]);
+    let mutatie_ids: Vec<Value> = ["mutatieId1", "mutatieId2"]
+        .into_iter()
+        .filter_map(|id| field(answer, id).cloned())
+        .collect();
+    json!({
+        "uitkomst": "verrekend",
+        "mutaties": mutaties,
+        "mutatie_ids": mutatie_ids,
+        "na_het_verrekenen": nog_open,
+    })
+}
+
+/// Whether an error of a change means e-Boekhouden certainly did not do it: it refused in words, the session
+/// was gone, or the request never went out. A timeout or a lost connection can come after the change was done.
+pub(super) fn zeker_niet_gedaan(error: &str) -> bool {
+    [
+        "e-Boekhouden weigert dit",
+        "Niet (meer) ingelogd",
+        "Niet ingelogd",
+        "Geen toegang",
+        "Dit bestaat niet (meer) bij e-Boekhouden",
+        "e-Boekhouden vraagt om rustiger",
+    ]
+    .iter()
+    .any(|start| error.starts_with(start))
+}
+
+/// An IBAN as e-Boekhouden's own form cleans it: no spaces or dots, capitals.
+pub(super) fn iban_schoon(value: &str) -> String {
+    value
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '.')
+        .flat_map(char::to_uppercase)
+        .collect()
+}
+
+/// An IBAN by ISO 13616: country, check digits, letters and digits only, and 1 modulo 97.
+pub(super) fn iban_geldig(iban: &str) -> bool {
+    let b = iban.as_bytes();
+    if !(15..=34).contains(&b.len())
+        || !b[..2].iter().all(u8::is_ascii_uppercase)
+        || !b[2..4].iter().all(u8::is_ascii_digit)
+        || !b.iter().all(u8::is_ascii_alphanumeric)
+    {
+        return false;
+    }
+    let mut rest = 0_u32;
+    for c in iban[4..].chars().chain(iban[..4].chars()) {
+        // A letter counts as two digits: A is 10, Z is 35.
+        let value = c.to_digit(36).unwrap_or(0);
+        rest = if value >= 10 {
+            (rest * 100 + value) % 97
+        } else {
+            (rest * 10 + value) % 97
+        };
+    }
+    rest == 1
+}
+
+/// The IBAN and name of a relatie as `GET relatie/{id}` gives them.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Begunstigde {
+    pub relatie_id: u64,
+    pub naam: String,
+    pub iban: String,
+}
+
+impl Begunstigde {
+    pub(super) fn from_relatie(relatie_id: u64, relatie: &Value) -> Self {
+        Self {
+            relatie_id,
+            naam: text(relatie, "bedrijf"),
+            iban: iban_schoon(&text(relatie, "iban")),
+        }
+    }
+}
+
+/// `POST openpost/export/betaalbestand?isCreditFactuur=false`, as the open posten list of e-Boekhouden sends it
+/// for "Betaalbestand maken" on crediteuren (`app-open-post-betaalbestand-form` in the public bundle): the own
+/// IBAN, whether the bank shows the payments as one line, and each open post by invoice number and relatie.
+/// e-Boekhouden writes the SEPA file itself and notes on each invoice when its betaalopdracht was made
+/// (`lastBeDatum` in the grid). The form has no execution date.
+///
+/// The form only takes posten that still have something to pay and a total above zero; credit notes go through
+/// a button of their own, which is not built. A relatie without an IBAN is refused by name here: what
+/// e-Boekhouden does with one is not known from the bundle.
+pub(super) fn betaalbestand(
+    posten: &[Post],
+    begunstigden: &[Begunstigde],
+    eigen_iban: &str,
+    groeperen: bool,
+    naar_bank: bool,
+) -> Result<Built, String> {
+    if posten.is_empty() {
+        return Err("Geef minstens één open post (factuurnummer met relatie_id)".into());
+    }
+    let eigen = iban_schoon(eigen_iban);
+    if eigen.is_empty() {
+        return Err("Er is geen eigen IBAN bekend om van te betalen: geef iban mee, of vul hem in e-Boekhouden in bij de bedrijfsgegevens".into());
+    }
+    if !iban_geldig(&eigen) {
+        return Err(format!("{eigen} is geen geldig IBAN om van te betalen"));
+    }
+    let mut lines = vec![line("Betalen van", &eigen)];
+    let mut totaal = 0.0;
+    for post in posten {
+        let open = round2(post.open);
+        if !open.is_finite() || open <= 0.0 {
+            return Err(format!(
+                "Factuur {} van {} heeft niets te betalen (nog open {}). Een creditfactuur gaat niet in dit betaalbestand",
+                post.factuur,
+                known(&post.relatie),
+                money(open)
+            ));
+        }
+        let wie = begunstigden
+            .iter()
+            .find(|b| b.relatie_id == post.relatie_id);
+        let naam = wie
+            .map(|b| b.naam.as_str())
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or(&post.relatie);
+        let iban = wie.map(|b| b.iban.as_str()).unwrap_or_default();
+        if iban.is_empty() {
+            return Err(format!(
+                "Relatie {} (id {}) heeft geen IBAN, dus factuur {} kan niet in het betaalbestand. Vul het IBAN in bij de relatie (relatie_wijzigen) of laat deze factuur weg. Er is niets gemaakt",
+                known(naam),
+                post.relatie_id,
+                post.factuur
+            ));
+        }
+        if !iban_geldig(iban) {
+            return Err(format!(
+                "Het IBAN van relatie {} (id {}) is niet geldig: {iban}. Er is niets gemaakt",
+                known(naam),
+                post.relatie_id
+            ));
+        }
+        totaal += open;
+        lines.push(line(
+            &format!("Factuur {}", post.factuur),
+            format!("{} naar {}, {iban}", money(open), known(naam)),
+        ));
+        if !post.betaalopdracht.is_empty() {
+            // e-Boekhouden itself only shows an icon for this; a second file for the same invoice pays it twice.
+            lines.push(line(
+                "Let op",
+                format!(
+                    "voor factuur {} is op {} al een betaalopdracht gemaakt. Kijk of die al bij de bank staat of is betaald voordat je dit goedkeurt",
+                    post.factuur,
+                    moment(&post.betaalopdracht)
+                ),
+            ));
+        }
+    }
+    let totaal = round2(totaal);
+    lines.push(line("Aantal", posten.len()));
+    lines.push(line("Totaal", money(totaal)));
+    lines.push(line(
+        "Op het afschrift",
+        if groeperen {
+            "als één afschrijving (gegroepeerd)"
+        } else {
+            "elke betaling apart"
+        },
+    ));
+    if naar_bank {
+        lines.push(line(
+            "Naar de bank",
+            "direct na het maken stuurt EB MCP het bestand via de bankkoppeling van e-Boekhouden naar ING, als die koppeling er voor dit IBAN is. Het staat daar dan klaar om te signeren",
+        ));
+        lines.push(line(
+            "Gevolg",
+            "e-Boekhouden maakt een SEPA-betaalbestand, noteert bij elke factuur dat er een betaalopdracht is gemaakt en zet het bestand klaar bij de bank. EB MCP slaat het ook op deze computer op. Er wordt pas betaald als jij de opdracht bij de bank signeert; dat doet EB MCP nooit.",
+        ));
+    } else {
+        lines.push(line(
+            "Gevolg",
+            "e-Boekhouden maakt een SEPA-betaalbestand en noteert bij elke factuur dat er een betaalopdracht is gemaakt. EB MCP slaat het bestand op deze computer op en stuurt het nergens heen. Er wordt pas betaald als iemand het bestand bij de bank aanbiedt en daar goedkeurt.",
+        ));
+    }
+    Ok(Built {
+        body: json!({
+            "batch": groeperen,
+            "iban": eigen,
+            "openPosten": posten.iter().map(|p| json!({"factuur": p.factuur, "relatieId": p.relatie_id})).collect::<Vec<_>>(),
+        }),
+        title: format!(
+            "Betaalbestand maken{}: {} {} voor {}",
+            if naar_bank {
+                " en naar de bank sturen"
+            } else {
+                ""
+            },
+            posten.len(),
+            if posten.len() == 1 {
+                "factuur"
+            } else {
+                "facturen"
+            },
+            money(totaal)
+        ),
+        lines,
+    })
+}
+
+/// What e-Boekhouden answered on the export: the id of the file to download and how many betaalopdrachten went
+/// in, or its errors, with which nothing was exported (the web app says so in those words).
+pub(super) fn betaalbestand_gemaakt(answer: &Value) -> Result<(u64, u64), String> {
+    if let Some(errors) = field(answer, "errors").filter(|e| !e.is_null()) {
+        let details: Vec<String> = match errors {
+            Value::Array(list) => list
+                .iter()
+                .map(|e| e.as_str().map_or_else(|| e.to_string(), str::to_owned))
+                .collect(),
+            other => vec![
+                other
+                    .as_str()
+                    .map_or_else(|| other.to_string(), str::to_owned),
+            ],
+        };
+        if !details.is_empty() {
+            return Err(format!(
+                "e-Boekhouden heeft geen betaalopdrachten geëxporteerd: {}",
+                details.join("; ")
+            ));
+        }
+    }
+    let id = field(answer, "fileId")
+        .and_then(Value::as_u64)
+        .filter(|id| *id > 0);
+    let count = field(answer, "succesCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    match id {
+        Some(id) => Ok((id, count)),
+        None => Err("onbekend".into()),
+    }
+}
+
+/// The page that hands a made betaalbestand to ING, as the web app opens it in a frame when the export's answer
+/// names an ING koppeling (`bankKoppel: "ING"`; `handleBankKoppelResponse` in the public bundle, and seen on a
+/// real administration on 2026-12-01): `bh/mingz.asp` with the file's name, the name ING gets and the id of the
+/// koppeling. Loading the page is the sending; there is no step in between. `None` when the answer names no
+/// ING koppeling or lacks one of the three; the other banks (ABN AMRO, Rabobank, bunq) are not built.
+pub(super) const ING_PAGINA: &str = "mingz.asp";
+
+pub(super) fn ing_verzending(answer: &Value) -> Option<Vec<(String, String)>> {
+    if text(answer, "bankKoppel") != "ING" {
+        return None;
+    }
+    let plain = |value: String| {
+        (!value.is_empty()
+            && value.len() <= 120
+            && !value.contains("..")
+            && value
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+        .then_some(value)
+    };
+    let file = plain(text(answer, "filename"))?;
+    let adit = plain(text(answer, "aditFileName"))?;
+    let koppel = field(answer, "koppelId")
+        .and_then(Value::as_u64)
+        .filter(|id| *id > 0)?;
+    Some(vec![
+        ("ACTION".to_owned(), "SENDLOM".to_owned()),
+        ("SOORT".to_owned(), "PAY".to_owned()),
+        ("f".to_owned(), file),
+        ("O".to_owned(), format!("{adit}.xml")),
+        ("RKID".to_owned(), koppel.to_string()),
+    ])
+}
+
+/// What the ING page said. Only its own words count as sent ("Verzending voltooid", seen on 2026-12-01); the
+/// login page means the classic session was gone and nothing went out; anything else is unknown, since the file
+/// may be at the bank.
+pub(super) fn naar_ing(
+    status: u16,
+    body: Option<&str>,
+    asks_login: bool,
+    error: Option<&str>,
+) -> Value {
+    let sent = (200..300).contains(&status)
+        && body.is_some_and(|b| b.to_lowercase().contains("verzending voltooid"));
+    if sent {
+        return json!({
+            "uitkomst": "verstuurd",
+            "bank": "ING",
+            "let_op": "Het bestand staat bij ING klaar om te signeren. Er is nog niets betaald: de gebruiker signeert de opdracht zelf in Mijn ING Zakelijk.",
+        });
+    }
+    // No request went out at all (the session was already gone here), or the page asked to sign in.
+    let never_asked = status == 0 && error.is_some_and(|e| e.starts_with("Niet ingelogd"));
+    if asks_login || never_asked {
+        return json!({
+            "uitkomst": "niet_verstuurd",
+            "bank": "ING",
+            "let_op": "e-Boekhouden vroeg om opnieuw in te loggen, dus het bestand is niet naar ING gestuurd. Het bestand zelf is wel gemaakt en opgeslagen: bied dat bij de bank aan, en maak het niet opnieuw.",
+        });
+    }
+    json!({
+        "uitkomst": "onbekend",
+        "bank": "ING",
+        "voor_de_gebruiker": "Kijk in Mijn ING Zakelijk of de batch er staat voordat je het bestand opnieuw laat maken of versturen.",
+        "let_op": format!(
+            "Of het bestand bij ING is aangekomen, is niet zeker ({}). Probeer het niet opnieuw: laat de gebruiker eerst in Mijn ING Zakelijk kijken of de batch er staat.",
+            error.unwrap_or("de pagina van e-Boekhouden zei niet dat de verzending is voltooid")
+        ),
+    })
+}
+
 /// What e-Boekhouden answered on `OpenPost/aanmaning`. `Err` only when the answer says that nothing was sent
 /// (`sendEmails` is there and 0). Any other answer that does not say how many went out may still have sent mail:
 /// it comes back as an unknown outcome with the advice to look at the history first, never as a plain error
@@ -571,6 +1076,7 @@ pub(super) fn verzonden(answer: &Value) -> Result<Value, String> {
             "uitkomst": "onbekend",
             "antwoord_van_e_boekhouden": answer,
             "let_op": "e-Boekhouden nam de opdracht aan maar zei niet hoeveel herinneringen er zijn verstuurd. Er kan dus al e-mail zijn verstuurd. Probeer het niet opnieuw voordat de historie (aanmaning_historie per factuur) is bekeken, en vertel de gebruiker dat de uitkomst onbekend is.",
+            "voor_de_gebruiker": "Of de herinneringen zijn verstuurd, is niet zeker. Kijk in de historie van de facturen bij de open posten voordat je het opnieuw laat proberen.",
         })),
     }
 }
