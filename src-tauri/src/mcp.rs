@@ -384,7 +384,7 @@ mod tests {
         }
         assert_eq!(
             names.len(),
-            31 + writes.len() + part_reads.len() + part_writes.len()
+            32 + writes.len() + part_reads.len() + part_writes.len()
         );
         assert_eq!(crate::tools::tool_count(), names.len());
 
@@ -916,6 +916,7 @@ mod tests {
             jar.clone(),
             &eboekhouden(seen.clone()).await,
         ));
+        state.set_headless();
         state.set_chat_approval(true);
         let account = state
             .accounts
@@ -1063,6 +1064,7 @@ mod tests {
         assert_eq!(seen.lock().unwrap().len(), 1);
 
         // A proposal older than the half hour is taken back instead of approved.
+        let booking_again = booking.clone();
         let (_, text) = call(7, "mutatie_toevoegen", booking).await;
         let old = waiting_id(&text);
         state.approvals.age_for_test(old, 31 * 60 * 1000);
@@ -1076,6 +1078,78 @@ mod tests {
         let record = settled(&state, old).await;
         assert_eq!(record.status, crate::approvals::Status::Withdrawn);
         assert_eq!(seen.lock().unwrap().len(), 1, "nothing more went out");
+
+        // The user's words cannot be checked on a server, so the chat approves adding and changing only: a
+        // deletion, something that goes out or a far-reaching change stays where it is.
+        let (danger, _answer) = state.approvals.ask(
+            crate::approvals::Ask {
+                account_id: account.id,
+                account: account.label.clone(),
+                client: "Claude".into(),
+                tool: "mutatie_verwijderen".into(),
+                title: "Mutatie 3908 verwijderen".into(),
+                lines: Vec::new(),
+                danger: true,
+                file: None,
+                statement: None,
+            },
+            crate::approvals::Technical {
+                args: serde_json::Value::Null,
+                body: serde_json::Value::Null,
+                log_id: None,
+            },
+            crate::state::now_ms(),
+        );
+        let (is_error, text) = call(
+            9,
+            "akkoord_geven",
+            serde_json::json!({"voorstel_id": danger.id, "antwoord_van_de_gebruiker": "ja, verwijder maar"}),
+        )
+        .await;
+        assert!(
+            is_error && text.contains("daarvoor geldt akkoord in de chat niet"),
+            "{text}"
+        );
+        assert_eq!(
+            state.approvals.get(danger.id).unwrap().record.status,
+            crate::approvals::Status::Waiting
+        );
+        assert_eq!(seen.lock().unwrap().len(), 1, "nothing more went out");
+        assert!(state.cannot_approve(true).is_some());
+        assert!(state.cannot_approve(false).is_none());
+
+        // Akkoord in de chat off: nobody can approve on a server, so a change that asks is refused at once
+        // instead of waiting for a yes that cannot come.
+        state.set_chat_approval(false);
+        let waiting = state.approvals.count();
+        let (is_error, text) = call(10, "mutatie_toevoegen", booking_again).await;
+        assert!(
+            is_error && text.contains("kan niemand akkoord geven"),
+            "{text}"
+        );
+        assert_eq!(state.approvals.count(), waiting, "no proposal was queued");
+        assert_eq!(seen.lock().unwrap().len(), 1, "nothing more went out");
+    }
+
+    /// A server tells its AI client that nobody can approve there when Akkoord in de chat is off.
+    #[test]
+    fn a_server_without_chat_approval_says_nobody_can_approve() {
+        use rmcp::ServerHandler;
+        let state = Arc::new(crate::state::testing::state_with(
+            Default::default(),
+            "http://127.0.0.1:9/v1/api/",
+        ));
+        assert_eq!(state.cannot_approve(true), None, "the app has its window");
+        state.set_headless();
+        assert!(state.cannot_approve(false).is_some());
+        let server = crate::tools::EbMcp::new(state.clone());
+        assert!(!server.tool_names().iter().any(|t| t == "akkoord_geven"));
+        let instructions = server.get_info().instructions.unwrap_or_default();
+        assert!(
+            instructions.contains("OP DEZE SERVER KAN NIEMAND AKKOORD GEVEN"),
+            "{instructions}"
+        );
+        assert!(!instructions.contains("akkoord_geven"), "{instructions}");
     }
 
     /// The app has its own window to approve in: no `akkoord_geven` there.
@@ -2696,7 +2770,9 @@ mod tests {
                     .unwrap_or_else(|| {
                         body.lines()
                             .filter_map(|l| l.strip_prefix("data:"))
-                            .filter_map(|d| serde_json::from_str::<serde_json::Value>(d.trim()).ok())
+                            .filter_map(|d| {
+                                serde_json::from_str::<serde_json::Value>(d.trim()).ok()
+                            })
                             .find(|v| v.get("id").is_some())
                             .unwrap_or_else(|| panic!("no JSON-RPC answer in {body}"))
                     })["result"]
@@ -2715,7 +2791,13 @@ mod tests {
         // A file that is no picture or pdf is refused, without its bytes.
         let answer = view(serde_json::json!({"id": 66})).await;
         assert_eq!(answer["isError"], true, "{answer}");
-        assert!(answer["content"][0]["text"].as_str().unwrap().contains("start.command"), "{answer}");
+        assert!(
+            answer["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("start.command"),
+            "{answer}"
+        );
         assert_eq!(answer["content"].as_array().unwrap().len(), 1);
 
         // Both are reads: no approval, and nothing changed at e-Boekhouden.

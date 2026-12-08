@@ -56,3 +56,7 @@ jobs:
         working-directory: src-tauri
       - run: cargo test --workspace
         working-directory: src-tauri
+      # The server without windows is a build of its own (server.Dockerfile): no Tauri, no default features.
+      - run: cargo clippy --no-default-features --bin eb-mcp-server -- -D warnings
+        if: runner.os == 'macOS'
+        working-directory: src-tauri

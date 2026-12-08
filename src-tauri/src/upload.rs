@@ -52,7 +52,7 @@ fn config() -> Result<(String, String), String> {
     let url = std::env::var("EB_MCP_UPLOADS_URL").unwrap_or_default();
     let token = std::env::var("EB_MCP_UPLOADS_TOKEN").unwrap_or_default();
     if url.trim().is_empty() || token.trim().is_empty() {
-        return Err("Deze EB MCP heeft geen uploaddienst (EB_MCP_UPLOADS_URL en EB_MCP_UPLOADS_TOKEN ontbreken); geef het bestand met een pad of in base64".into());
+        return Err("Deze EB MCP heeft geen uploaddienst (EB_MCP_UPLOADS_URL en EB_MCP_UPLOADS_TOKEN ontbreken); geef het bestand in base64".into());
     }
     Ok((
         url.trim().trim_end_matches('/').to_owned(),

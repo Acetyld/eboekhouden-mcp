@@ -100,6 +100,9 @@ pub struct AppState {
     /// Akkoord in de chat (`eb-mcp-server`): there is no window to approve in, so the AI client approves a
     /// waiting change with `akkoord_geven`, and only after the user said yes in the chat. Off in the app.
     chat_approval: AtomicBool,
+    /// `eb-mcp-server`: there is no window, so nobody can approve there. A change that needs approval is then
+    /// refused, unless it is one the chat may approve (`chat_approval`, adding and changing only).
+    headless: AtomicBool,
     /// When EB MCP last signed an account in again by itself after its session expired (`revive`).
     revived: Mutex<HashMap<Uuid, Instant>>,
 }
@@ -135,6 +138,7 @@ impl AppState {
             sign_in: OnceLock::new(),
             approval_wait_secs: AtomicU64::new(0),
             chat_approval: AtomicBool::new(false),
+            headless: AtomicBool::new(false),
             revived: Mutex::default(),
         }
     }
@@ -147,6 +151,34 @@ impl AppState {
     /// Turns approval through the chat on; set once at the start, before the server takes calls.
     pub fn set_chat_approval(&self, on: bool) {
         self.chat_approval.store(on, Ordering::Relaxed);
+    }
+
+    /// Whether EB MCP runs without a window (`eb-mcp-server`).
+    pub fn headless(&self) -> bool {
+        self.headless.load(Ordering::Relaxed)
+    }
+
+    /// Says EB MCP runs without a window; set once at the start, before the server takes calls.
+    pub fn set_headless(&self) {
+        self.headless.store(true, Ordering::Relaxed);
+    }
+
+    /// Why nobody can approve a change of this kind here, when that is so: on a server there is no window, and
+    /// the chat approves adding and changing only (`danger`: deleting, sending, far-reaching), and only when
+    /// Akkoord in de chat is on. A yes in the chat is words the AI client passes on, which a server cannot
+    /// check; that is too little for a change that cannot be taken back.
+    pub fn cannot_approve(&self, danger: bool) -> Option<&'static str> {
+        if !self.headless() {
+            return None;
+        }
+        if !self.chat_approval() {
+            return Some(
+                "Deze wijziging vraagt akkoord en op deze server kan niemand akkoord geven: er is geen venster en akkoord in de chat staat uit. Er is niets gewijzigd. Probeer het niet opnieuw; de gebruiker doet dit in e-Boekhouden zelf of met de EB MCP-app.",
+            );
+        }
+        danger.then_some(
+            "Verwijderen, versturen en ingrijpende wijzigingen vragen akkoord in een venster van EB MCP, en dat heeft deze server niet: akkoord in de chat geldt alleen voor boeken en wijzigen. Er is niets gewijzigd. Probeer het niet opnieuw; de gebruiker doet dit in e-Boekhouden zelf of met de EB MCP-app.",
+        )
     }
 
     /// How long a tool call waits for the user's approval; `None`: it does not wait.

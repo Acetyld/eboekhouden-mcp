@@ -10,11 +10,14 @@
 //! - `EB_MCP_LISTEN` (default `0.0.0.0:47821`) and `EB_MCP_HOSTS` (default `eb-mcp,localhost,127.0.0.1`): the
 //!   address to bind and the Host names a request may use, comma-separated, without a port.
 //! - `EB_MCP_KEEP_SIGNED_IN` (default `true`): Blijf ingelogd. With `false`, `EB_MCP_IDLE_MINUTES` (default 30).
-//! - `EB_MCP_CHAT_APPROVAL` (default `true`): Akkoord in de chat. There is no window to approve in, so a change
-//!   that needs approval waits until the AI client calls `akkoord_geven`, which it may do only after the user
-//!   said yes to that change in the chat (tools.rs). With `false` such a change can only be withdrawn.
-//!
-//! Nothing here reads files on another computer: tools that take a path read it on the server.
+//! - `EB_MCP_CHAT_APPROVAL` (default `false`): Akkoord in de chat. There is no window to approve in, so a change
+//!   that needs approval is refused. With `true`, adding and changing wait until the AI client calls
+//!   `akkoord_geven`, which it may do only after the user said yes to that change in the chat (tools.rs). The
+//!   server cannot check that the user said it, so deleting, sending and far-reaching changes stay refused
+//!   either way: they only run for an account that allows them without approval.
+//! - `EB_MCP_FILES` (optional, an existing folder): the only folder a tool reads a file from by path (`pad`) or
+//!   saves a file in (`map`). Without it both are refused, and a file comes in the call or through the upload
+//!   service (upload.rs). A path is followed through its links first, so a link out of the folder is refused.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -39,6 +42,7 @@ pub struct Config {
     pub keep_signed_in: bool,
     pub idle_minutes: u32,
     pub chat_approval: bool,
+    pub files: Option<PathBuf>,
     pub credentials: HashMap<Uuid, (String, String)>,
 }
 
@@ -88,7 +92,20 @@ impl Config {
                 .ok_or("EB_MCP_IDLE_MINUTES is geen positief aantal minuten")?,
             None => 30,
         };
-        let chat_approval = flag(var("EB_MCP_CHAT_APPROVAL"), true, "EB_MCP_CHAT_APPROVAL")?;
+        let chat_approval = flag(var("EB_MCP_CHAT_APPROVAL"), false, "EB_MCP_CHAT_APPROVAL")?;
+        let files = match var("EB_MCP_FILES")
+            .map(|f| f.trim().to_owned())
+            .filter(|f| !f.is_empty())
+        {
+            // Followed through its links once, here: a path is compared with the folder as it really is.
+            Some(folder) => Some(
+                std::fs::canonicalize(&folder)
+                    .ok()
+                    .filter(|f| f.is_dir())
+                    .ok_or(format!("EB_MCP_FILES is geen bestaande map: {folder}"))?,
+            ),
+            None => None,
+        };
         let accounts = AccountStore::open(&data)
             .map_err(|e| format!("accounts.json in {} niet te lezen: {e}", data.display()))?;
         let mut credentials = HashMap::new();
@@ -111,6 +128,7 @@ impl Config {
                 keep_signed_in,
                 idle_minutes,
                 chat_approval,
+                files,
                 credentials,
             },
             accounts,
@@ -178,7 +196,9 @@ pub async fn run(config: Config, accounts: AccountStore) -> Result<(), String> {
     state.approvals.open(approvals::history_file(&config.data));
     // A call through a gateway may not stay open for minutes: a change that needs approval answers at once.
     state.set_approval_wait(None);
+    state.set_headless();
     state.set_chat_approval(config.chat_approval);
+    crate::tools::limit_files_to(config.files.clone());
 
     let signing = state.clone();
     state.on_sign_in(move |id| {
@@ -236,7 +256,7 @@ pub async fn run(config: Config, accounts: AccountStore) -> Result<(), String> {
     });
 
     log::info!(
-        "EB MCP {} serves {} on {} (hosts {}), {} account(s), Blijf ingelogd {}, akkoord in de chat {}",
+        "EB MCP {} serves {} on {} (hosts {}), {} account(s), Blijf ingelogd {}, akkoord in de chat {}, bestanden {}",
         env!("CARGO_PKG_VERSION"),
         mcp::PATH,
         config.listen,
@@ -244,6 +264,10 @@ pub async fn run(config: Config, accounts: AccountStore) -> Result<(), String> {
         account_count,
         if keep { "aan" } else { "uit" },
         if config.chat_approval { "aan" } else { "uit" },
+        config
+            .files
+            .as_ref()
+            .map_or("uit".to_owned(), |f| f.display().to_string()),
     );
     if !missing.is_empty() {
         log::warn!(
@@ -361,11 +385,41 @@ mod tests {
         assert_eq!(accounts.list().len(), 1);
         assert_eq!(config.listen, "0.0.0.0:47821".parse().unwrap());
         assert_eq!(config.hosts, ["eb-mcp", "localhost", "127.0.0.1"]);
-        assert!(config.keep_signed_in && config.chat_approval);
+        assert!(config.keep_signed_in);
+        assert!(!config.chat_approval, "approving in the chat is asked for");
+        assert_eq!(config.files, None, "no folder to read or save files in");
         assert_eq!(
             config.credentials.get(&id),
             Some(&("dion@example.nl".to_owned(), "geheim".to_owned()))
         );
+    }
+
+    /// Akkoord in de chat is asked for, and the folder for files is an existing one, followed through its links.
+    #[test]
+    fn reads_chat_approval_and_the_folder_for_files() {
+        let (dir, _) = dir_with_account();
+        let files = dir.join("bestanden");
+        std::fs::create_dir_all(&files).unwrap();
+        let env = |files: String| -> HashMap<&str, String> {
+            [
+                ("EB_MCP_TOKEN", "x".repeat(40)),
+                ("EB_MCP_DATA", dir.display().to_string()),
+                ("EB_MCP_CHAT_APPROVAL", "ja".to_owned()),
+                ("EB_MCP_FILES", files),
+            ]
+            .into()
+        };
+        let set = env(format!(" {} ", files.display()));
+        let (config, _) = Config::from(|n| set.get(n).cloned()).unwrap();
+        assert!(config.chat_approval);
+        assert_eq!(config.files, Some(std::fs::canonicalize(&files).unwrap()));
+        let gone = env(dir.join("weg").display().to_string());
+        let Err(error) = Config::from(|n| gone.get(n).cloned()) else {
+            panic!("a folder that is not there is refused");
+        };
+        assert!(error.contains("EB_MCP_FILES"), "{error}");
+        let file = env(dir.join("accounts.json").display().to_string());
+        assert!(Config::from(|n| file.get(n).cloned()).is_err());
     }
 
     #[test]
