@@ -291,6 +291,7 @@ mod tests {
             "bijlage_bekijken",
             "get",
             "mutatie",
+            "mutaties_met_regels",
             "facturen",
             "factuur",
             "abonnementen",

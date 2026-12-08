@@ -420,6 +420,50 @@ pub struct MutatieArgs {
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct MutatiesMetRegelsArgs {
+    /// Mutatienummers, hoogstens 25 per aanroep.
+    pub nrs: Vec<u64>,
+    /// Naam van het account in EB MCP, zoals status hem noemt. Verplicht zodra er meer dan één account in EB MCP staat.
+    pub account: Option<String>,
+}
+
+/// How many mutaties `mutaties_met_regels` fetches in one call: each is a call to e-Boekhouden of its own, and the
+/// tool has to answer well within the minute an AI client waits.
+const MUTATIES_AT_ONCE: usize = 25;
+
+/// The mutatienummers a call asks for, each once and in the order given, or why the list is refused.
+fn mutatie_numbers(nrs: &[u64]) -> Result<Vec<u64>, String> {
+    let mut wanted: Vec<u64> = Vec::new();
+    for nr in nrs {
+        if !wanted.contains(nr) {
+            wanted.push(*nr);
+        }
+    }
+    if wanted.is_empty() {
+        return Err("Geef minstens één mutatienummer in nrs".into());
+    }
+    if wanted.len() > MUTATIES_AT_ONCE {
+        return Err(format!(
+            "Hoogstens {MUTATIES_AT_ONCE} mutaties per aanroep (dit zijn er {}); verdeel ze over meer aanroepen",
+            wanted.len()
+        ));
+    }
+    Ok(wanted)
+}
+
+/// Whether a failed read says the rest of a batch will fail too: nobody signed in, or EB MCP holds its calls back.
+fn stops_a_batch(error: &str) -> bool {
+    [
+        "Niet ingelogd",
+        "Te veel aanroepen",
+        "e-Boekhouden gaf net fouten",
+        "De sessie van",
+    ]
+    .iter()
+    .any(|start| error.starts_with(start))
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct ArchiefUploadenArgs {
     /// Volledig pad van het bestand op de computer waar EB MCP draait, bijvoorbeeld /Users/naam/Downloads/bon.pdf. Hoogstens 5 MB. Of geef inhoud_base64.
     pub pad: Option<String>,
@@ -4212,6 +4256,65 @@ impl EbMcp {
     }
 
     #[tool(
+        description = "Meerdere mutaties met al hun regels in één aanroep, op mutatienummer (nrs, hoogstens 25): voor een controle van veel mutaties, in plaats van per mutatie de tool mutatie. Het antwoord heeft per nummer de mutatie zoals mutatie hem geeft (mutaties), en apart de nummers die niet zijn opgehaald met de reden (niet_opgehaald). Is er niemand ingelogd of houdt EB MCP de aanroepen tegen, dan stopt de tool en staan de rest van de nummers bij niet_opgehaald: vraag die later opnieuw.",
+        annotations(title = "Mutaties met regels", read_only_hint = true)
+    )]
+    async fn mutaties_met_regels(
+        &self,
+        Parameters(args): Parameters<MutatiesMetRegelsArgs>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let run = match self.begin(
+            &context,
+            "mutaties_met_regels",
+            &args,
+            args.account.as_deref(),
+        ) {
+            Ok(run) => run,
+            Err(answer) => return Ok(answer),
+        };
+        let wanted = match mutatie_numbers(&args.nrs) {
+            Ok(wanted) => wanted,
+            Err(message) => return Ok(self.fail(run, message)),
+        };
+        let mut found = Vec::new();
+        let mut missed = Vec::new();
+        let mut stopped: Option<String> = None;
+        for nr in &wanted {
+            if let Some(reason) = &stopped {
+                missed.push(json!({"nr": nr, "reden": reason}));
+                continue;
+            }
+            match self
+                .fetch(&run, &format!("mutatie/nr/{nr}/model"), Vec::new())
+                .await
+            {
+                Ok(mutatie) => found.push(json!({"nr": nr, "mutatie": mutatie})),
+                Err(error) => {
+                    if stops_a_batch(&error) {
+                        stopped = Some(error.clone());
+                    }
+                    missed.push(json!({"nr": nr, "reden": error}));
+                }
+            }
+        }
+        // Nothing at all came back and the reason holds for every number: that is an error, not an empty answer.
+        if found.is_empty()
+            && let Some(reason) = stopped
+        {
+            return Ok(self.fail(run, reason));
+        }
+        let value = json!({
+            "account": run.account.label,
+            "administratie": run.account.administration,
+            "rijen": found.len(),
+            "mutaties": found,
+            "niet_opgehaald": missed,
+        });
+        Ok(self.done(run, value))
+    }
+
+    #[tool(
         description = "Een mutatie boeken, zoals op de schermen Invoeren > Facturen, Afschrift/bonnetjes en Memoriaal: factuur ontvangen of verstuurd, factuurbetaling ontvangen of verstuurd, geld ontvangen of uitgegeven, of memoriaal. Met bankregel_id wordt een onverwerkte bankregel daarmee verwerkt, bij elke soort, ook een factuurbetaling: geef de bankrekening, de datum en het bedrag van de regel, zodat hij niet nog eens geboekt hoeft te worden. Het voorstel toont de bankregel en zegt het als rekening, richting of totaal ervan afwijken. Zonder bankregel_id blijft de bankregel open staan. Met bijlage (het volledige pad van de factuur of bon op deze computer, hoogstens 5 MB) zet EB MCP het bestand na de boeking in het digitaal archief en koppelt het aan de nieuwe mutatie, met hetzelfde akkoord: één aanroep in plaats van mutatie_toevoegen plus archief_uploaden. Mislukt de boeking, dan wordt er niets geüpload; mislukt alleen de bijlage, dan staat de boeking en zegt bijlage.let_op hoe je alleen het bestand alsnog toevoegt. Rekeningen gaan op code (zie grootboek), btw op code (GEEN, HOOG_VERK_21, HOOG_INK_21, LAAG_VERK_9, ...); e-Boekhouden rekent de btw zelf uit. Werkt alleen als de gebruiker schrijven voor het account heeft aangezet; de gebruiker keurt de boeking eerst goed in EB MCP. Vraagt de wijziging akkoord, dan komt er status wacht met een voorstel_id terug: de wijziging gaat door zodra de gebruiker in EB MCP goedkeurt, akkoord_status geeft later de uitkomst, en je kunt intussen verder met ander werk. Doe de aanroep dan niet opnieuw. Heeft de gebruiker wachten in de aanroep aangezet, dan blijft de aanroep eerst hooguit een paar minuten open en geeft hij de uitkomst zelf als de gebruiker in die tijd beslist.",
         annotations(
             title = "Mutatie toevoegen",
@@ -6532,6 +6635,23 @@ mod tests {
             "once committed the change belongs to the queue and is not stopped halfway"
         );
         assert!(gate.committed());
+    }
+
+    #[test]
+    fn a_batch_of_mutaties_takes_each_number_once_and_at_most_twenty_five() {
+        assert_eq!(mutatie_numbers(&[7, 3, 7, 9]).unwrap(), vec![7, 3, 9]);
+        assert!(mutatie_numbers(&[]).unwrap_err().contains("minstens één"));
+        let many: Vec<u64> = (1..=26).collect();
+        assert!(mutatie_numbers(&many).unwrap_err().contains("Hoogstens 25"));
+        assert_eq!(mutatie_numbers(&many[..25]).unwrap().len(), 25);
+        // What ends a batch early, and what only concerns one number.
+        assert!(stops_a_batch(
+            "Niet ingelogd bij Studio Noord. Log in met de tool inloggen"
+        ));
+        assert!(stops_a_batch("Te veel aanroepen tegelijk voor dit account"));
+        assert!(!stops_a_batch(
+            "e-Boekhouden gaf niets terug op mutatie/nr/9/model"
+        ));
     }
 
     #[test]

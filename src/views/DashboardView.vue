@@ -173,7 +173,7 @@ function bar(part: number, of: number): string {
         </div>
         <div class="legend">
           <span><i class="sw eb" />e-Boekhouden</span><span><i class="sw mcp" />MCP</span><span><i class="sw err" />Fouten</span>
-          <Transition name="fade"><span v-if="live"><i class="sw limit" />Rem {{ LIMIT_PER_MINUTE }} per minuut</span></Transition>
+          <Transition name="fade"><span v-if="live"><i class="sw limit" />Rem {{ LIMIT_PER_MINUTE }} per minuut per account</span></Transition>
         </div>
         <div class="chart" @mouseleave="hover = null">
           <span v-for="v in gridLines" :key="v" class="grid-line" :style="{ bottom: `${(v / top) * 100}%` }"><span>{{ v }}</span></span>
