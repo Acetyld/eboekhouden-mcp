@@ -896,6 +896,14 @@ pub struct BijlageDownloadenArgs {
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct BijlageBekijkenArgs {
+    /// Id van het bestand in het digitaal archief (uit mutatie_bijlagen of digitaal_archief).
+    pub id: u64,
+    /// Naam van het account in EB MCP, zoals status hem noemt. Verplicht zodra er meer dan één account in EB MCP staat.
+    pub account: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct GetArgs {
     /// Pad onder /v1/api/, bijvoorbeeld "relatie/gridtable". Alleen leesbare paden van de API-kaart.
     pub pad: String,
@@ -2146,9 +2154,13 @@ impl EbMcp {
         ))
     }
 
-    /// Fetches one file of the digitaal archief and saves it on this computer, next to whatever is there already.
-    /// Only GETs go to e-Boekhouden; the file goes nowhere but the folder.
-    async fn save_bijlage(&self, run: &Run, id: u64, map: Option<&str>) -> Result<Value, String> {
+    /// The bytes of one file of the digitaal archief: its name in the archive, the name to give it and what kind
+    /// of file it is. Only GETs go to e-Boekhouden.
+    async fn fetch_bijlage(
+        &self,
+        run: &Run,
+        id: u64,
+    ) -> Result<(Vec<u8>, Option<String>, String, &'static str), String> {
         let info = self.fetch(run, &format!("folder/{id}"), Vec::new()).await?;
         let naam = info.get("naam").and_then(Value::as_str).map(str::to_owned);
         if info.get("soort").and_then(Value::as_str) != Some("F") {
@@ -2157,20 +2169,6 @@ impl EbMcp {
                 naam.as_deref().unwrap_or("Dit id")
             ));
         }
-        let named = map.map(str::trim).filter(|m| !m.is_empty());
-        let dir = match named {
-            Some(named) => download_dir(Some(named))?,
-            None => {
-                let dir = bijlagen_dir(
-                    &download_dir(None)?,
-                    run.account.administration.as_deref(),
-                    &run.account.label,
-                );
-                std::fs::create_dir_all(&dir)
-                    .map_err(|e| format!("De map {} is niet aan te maken: {e}", dir.display()))?;
-                dir
-            }
-        };
         let path = format!("folder/{id}/download");
         let (call, file) = self
             .state
@@ -2186,6 +2184,68 @@ impl EbMcp {
         };
         let content_type = sniff_type(&bytes, header_name.as_deref().or(naam.as_deref()));
         let name = bijlage_name(header_name.as_deref(), naam.as_deref(), id, content_type);
+        Ok((bytes, naam, name, content_type))
+    }
+
+    /// The answer of bijlage_bekijken: the facts of the file, then the file itself, a picture as an image and a
+    /// pdf as an embedded resource, so a client without access to the server's files can look at it. Nothing is
+    /// saved anywhere.
+    async fn view_bijlage(&self, run: &Run, id: u64) -> Result<(Value, Option<ContentBlock>), String> {
+        let (bytes, naam, name, content_type) = self.fetch_bijlage(run, id).await?;
+        let info = json!({
+            "id": id,
+            "bestandsnaam": name,
+            "naam_in_archief": naam,
+            "bytes": bytes.len(),
+            "content_type": content_type,
+        });
+        if bytes.len() > VIEW_MAX_BYTES {
+            return Err(format!(
+                "{name} is {} bytes, te groot om te tonen (hoogstens {VIEW_MAX_BYTES}). Bekijk hem in e-Boekhouden.",
+                bytes.len()
+            ));
+        }
+        let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes);
+        let block = match content_type {
+            "image/jpeg" | "image/png" | "image/gif" | "image/webp" => {
+                Some(ContentBlock::image(encoded, content_type))
+            }
+            "application/pdf" => Some(ContentBlock::resource(
+                ResourceContents::BlobResourceContents {
+                    uri: format!("eb-mcp://bijlage/{}", name.replace(' ', "%20")),
+                    mime_type: Some("application/pdf".to_owned()),
+                    blob: encoded,
+                    meta: None,
+                },
+            )),
+            _ => None,
+        };
+        match block {
+            Some(block) => Ok((info, Some(block))),
+            None => Err(format!(
+                "{name} is {content_type}: alleen een jpg, png, gif, webp of pdf kan EB MCP tonen. Bekijk hem in e-Boekhouden."
+            )),
+        }
+    }
+
+    /// Fetches one file of the digitaal archief and saves it on this computer, next to whatever is there already.
+    /// Only GETs go to e-Boekhouden; the file goes nowhere but the folder.
+    async fn save_bijlage(&self, run: &Run, id: u64, map: Option<&str>) -> Result<Value, String> {
+        let named = map.map(str::trim).filter(|m| !m.is_empty());
+        let dir = match named {
+            Some(named) => download_dir(Some(named))?,
+            None => {
+                let dir = bijlagen_dir(
+                    &download_dir(None)?,
+                    run.account.administration.as_deref(),
+                    &run.account.label,
+                );
+                std::fs::create_dir_all(&dir)
+                    .map_err(|e| format!("De map {} is niet aan te maken: {e}", dir.display()))?;
+                dir
+            }
+        };
+        let (bytes, naam, name, content_type) = self.fetch_bijlage(run, id).await?;
         // The archive decides the name and the bytes, and this tool asks no approval: in a folder the client
         // picked, only a document may land, never something the system would run or load from there.
         if named.is_some() && !is_document(&name) {
@@ -2991,6 +3051,9 @@ fn is_document(name: &str) -> bool {
 
 /// The default folder for archive files: Downloads/EB MCP/<administratie>, or the account's label when the
 /// administration has no usable name.
+/// The largest archive file bijlage_bekijken returns: Claude takes images up to 5 MB.
+const VIEW_MAX_BYTES: usize = 5 * 1024 * 1024;
+
 fn bijlagen_dir(
     downloads: &std::path::Path,
     administration: Option<&str>,
@@ -3977,7 +4040,7 @@ impl EbMcp {
     }
 
     #[tool(
-        description = "Het digitaal archief. Zonder map_id: alle mappen (id, naam, parent; 0 is de hoofdmap). Met map_id: de submappen van die map (mappen) en één pagina van zijn bestanden (data), nieuwste eerst, per bestand id, naam, datum, grootte in bytes, gekoppeld (aan hoeveel mutaties of andere dingen) en status (bijvoorbeeld het mutatienummer waaronder hij is ingevoerd). Bladeren: limit (standaard 50, hoogstens 200) en offset. Het antwoord geeft totaal (bestanden in de map, na zoek), offset, aantal en volgende_offset: geef die als offset mee voor de volgende pagina; ontbreekt hij, dan is dit de laatste pagina. Een pagina stopt ook eerder dan limit als het antwoord anders te groot wordt. Zoek op een deel van de bestandsnaam met zoek. Bestanden in de prullenbak staan er niet in. Haal een bestand op met bijlage_downloaden.",
+        description = "Het digitaal archief. Zonder map_id: alle mappen (id, naam, parent; 0 is de hoofdmap). Met map_id: de submappen van die map (mappen) en één pagina van zijn bestanden (data), nieuwste eerst, per bestand id, naam, datum, grootte in bytes, gekoppeld (aan hoeveel mutaties of andere dingen) en status (bijvoorbeeld het mutatienummer waaronder hij is ingevoerd). Bladeren: limit (standaard 50, hoogstens 200) en offset. Het antwoord geeft totaal (bestanden in de map, na zoek), offset, aantal en volgende_offset: geef die als offset mee voor de volgende pagina; ontbreekt hij, dan is dit de laatste pagina. Een pagina stopt ook eerder dan limit als het antwoord anders te groot wordt. Zoek op een deel van de bestandsnaam met zoek. Bestanden in de prullenbak staan er niet in. Bekijk een bestand met bijlage_bekijken, of sla het op met bijlage_downloaden.",
         annotations(title = "Digitaal archief", read_only_hint = true)
     )]
     async fn digitaal_archief(
@@ -4015,7 +4078,7 @@ impl EbMcp {
     }
 
     #[tool(
-        description = "De bestanden uit het digitaal archief die aan een mutatie gekoppeld zijn (bonnen, facturen), op mutatienummer: id, naam, datum en grootte. Haal een bestand op met bijlage_downloaden.",
+        description = "De bestanden uit het digitaal archief die aan een mutatie gekoppeld zijn (bonnen, facturen), op mutatienummer: id, naam, datum en grootte. Bekijk een bestand met bijlage_bekijken, of sla het op met bijlage_downloaden.",
         annotations(title = "Bijlagen van een mutatie", read_only_hint = true)
     )]
     async fn mutatie_bijlagen(
@@ -4068,6 +4131,29 @@ impl EbMcp {
         let path = format!("folder/{}/download", args.id);
         let result = self.save_bijlage(&run, args.id, args.map.as_deref()).await;
         Ok(self.end(run, &path, result))
+    }
+
+    #[tool(
+        description = "Een bestand uit het digitaal archief (een bon of factuur) bekijken, op id (uit mutatie_bijlagen of digitaal_archief). Een jpg, png, gif of webp komt terug als afbeelding, een pdf als document, samen met id, bestandsnaam, grootte en soort. Hoogstens 5 MB. Slaat niets op en verandert niets in e-Boekhouden. Andere soorten bestanden worden geweigerd.",
+        annotations(title = "Bijlage bekijken", read_only_hint = true)
+    )]
+    async fn bijlage_bekijken(
+        &self,
+        Parameters(args): Parameters<BijlageBekijkenArgs>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let run = match self.begin(&context, "bijlage_bekijken", &args, args.account.as_deref()) {
+            Ok(run) => run,
+            Err(answer) => return Ok(answer),
+        };
+        let path = format!("folder/{}/download", args.id);
+        let (info, block) = match self.view_bijlage(&run, args.id).await {
+            Ok(done) => done,
+            Err(message) => return Ok(self.end(run, &path, Err(message))),
+        };
+        let mut answer = self.end(run, &path, Ok(info));
+        answer.content.extend(block);
+        Ok(answer)
     }
 
     #[tool(
@@ -6128,7 +6214,7 @@ const CHAT_INSTRUCTIONS: &str = "Leest de boekhouding in e-Boekhouden van de acc
      Een geïmporteerde bankregel verwerken kan: bankregels geeft de onverwerkte regels met hun id, en mutatie_toevoegen met bankregel_id boekt de mutatie en verwerkt de regel in één keer, bij elke soort, ook een factuurbetaling. Boek geld van een bankregel nooit zonder bankregel_id: dan blijft de regel open staan en dreigt een dubbele boeking. \
      Een verkoopfactuur die gemaakt is maar nog niet verwerkt (verwerkt leeg bij facturen) heeft nog geen mutatie, dus een betaling kan er niet aan gekoppeld worden: verwerk hem eerst met factuur_verwerken. \
      Kan een bankregel nog niet geboekt worden (bijvoorbeeld omdat de factuur nog ontbreekt), zet er dan een opmerking bij met bankregel_opmerking_wijzigen, zoals \"wacht op factuur\". \
-     Tools met een pad (een bijlage bij mutatie_toevoegen, archief_uploaden, afschrift_inlezen) lezen dat pad op de server, niet op de computer van de gebruiker, en bestanden die een tool opslaat (bijlage_downloaden, pdf's) komen op de server terecht: gebruik die alleen als de gebruiker weet dat het bestand daar staat. Een bestand uit de chat (een bon, factuur of csv-afschrift) geef je mee in de aanroep zelf, in base64: bijlage_base64 met bijlage_naam bij mutatie_toevoegen, inhoud_base64 met naam bij archief_uploaden en afschrift_inlezen. \
+     Tools met een pad (een bijlage bij mutatie_toevoegen, archief_uploaden, afschrift_inlezen) lezen dat pad op de server, niet op de computer van de gebruiker, en bestanden die een tool opslaat (bijlage_downloaden, pdf's) komen op de server terecht: gebruik die alleen als de gebruiker weet dat het bestand daar staat. Een bon of factuur uit het archief bekijk je met bijlage_bekijken. Een bestand uit de chat (een bon, factuur of csv-afschrift) geef je mee in de aanroep zelf, in base64: bijlage_base64 met bijlage_naam bij mutatie_toevoegen, inhoud_base64 met naam bij archief_uploaden en afschrift_inlezen. \
      Een btw-aangifte, ICP-opgave of suppletie versturen, indienen of betalen kan EB MCP niet: dat doet de gebruiker zelf. Wel kan btwaangifte_betaallink de iDEAL-link van een verstuurde aangifte opzoeken: toon die link aan de gebruiker om zelf te openen, open of volg hem nooit zelf. \
      Is een account niet ingelogd of is zijn sessie verlopen, log het dan in met inloggen: de server heeft de inloggegevens zelf en jij ziet ze nooit. Mislukt dat, probeer het niet telkens opnieuw: herhaalde mislukte pogingen kunnen het account bij e-Boekhouden blokkeren. Vraagt e-Boekhouden om een bevestiging per mail (inloggen vanaf een nieuwe plek), zeg dat dan tegen de gebruiker. \
      Staat er meer dan één account in EB MCP, dan moet elke tool de account-parameter meekrijgen; status zegt welke accounts er zijn.";
@@ -6428,7 +6514,7 @@ mod tests {
     fn counts_its_tools_on_the_router() {
         // The tools of this file, plus what each part names in its own module.
         let [reads, writes, _] = part_tools();
-        assert_eq!(tool_count(), 60 + reads.len() + writes.len());
+        assert_eq!(tool_count(), 61 + reads.len() + writes.len());
     }
 
     #[test]

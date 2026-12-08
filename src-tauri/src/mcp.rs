@@ -288,6 +288,7 @@ mod tests {
             "digitaal_archief",
             "mutatie_bijlagen",
             "bijlage_downloaden",
+            "bijlage_bekijken",
             "get",
             "mutatie",
             "facturen",
@@ -382,7 +383,7 @@ mod tests {
         }
         assert_eq!(
             names.len(),
-            30 + writes.len() + part_reads.len() + part_writes.len()
+            31 + writes.len() + part_reads.len() + part_writes.len()
         );
         assert_eq!(crate::tools::tool_count(), names.len());
 
@@ -2680,6 +2681,41 @@ mod tests {
         );
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), before);
         std::fs::remove_dir_all(&dir).unwrap();
+
+        // Viewing returns the facts as text and the photo itself as an image, and saves nothing.
+        let view = |arguments: serde_json::Value| {
+            let request = post(
+                serde_json::json!({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "bijlage_bekijken", "arguments": arguments}}),
+                session.clone(),
+            );
+            async move {
+                let body = request.await.unwrap().text().await.unwrap();
+                serde_json::from_str::<serde_json::Value>(&body)
+                    .ok()
+                    .unwrap_or_else(|| {
+                        body.lines()
+                            .filter_map(|l| l.strip_prefix("data:"))
+                            .filter_map(|d| serde_json::from_str::<serde_json::Value>(d.trim()).ok())
+                            .find(|v| v.get("id").is_some())
+                            .unwrap_or_else(|| panic!("no JSON-RPC answer in {body}"))
+                    })["result"]
+                    .clone()
+            }
+        };
+        let answer = view(serde_json::json!({"id": 5})).await;
+        assert_ne!(answer["isError"], true, "{answer}");
+        let info: serde_json::Value =
+            serde_json::from_str(answer["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(info["data"]["bestandsnaam"], "bon-5.jpg");
+        assert_eq!(info["data"]["content_type"], "image/jpeg");
+        assert_eq!(answer["content"][1]["type"], "image");
+        assert_eq!(answer["content"][1]["mimeType"], "image/jpeg");
+        assert_eq!(answer["content"][1]["data"], "/9j/4A==");
+        // A file that is no picture or pdf is refused, without its bytes.
+        let answer = view(serde_json::json!({"id": 66})).await;
+        assert_eq!(answer["isError"], true, "{answer}");
+        assert!(answer["content"][0]["text"].as_str().unwrap().contains("start.command"), "{answer}");
+        assert_eq!(answer["content"].as_array().unwrap().len(), 1);
 
         // Both are reads: no approval, and nothing changed at e-Boekhouden.
         assert_eq!(state.approvals.count(), 0);
