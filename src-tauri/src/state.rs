@@ -352,7 +352,7 @@ impl AppState {
                 self.note_use(account_id);
                 Ok((cookies, label))
             }
-            None => Err(Box::new((not_signed_in(path, &[], &label), label))),
+            None => Err(Box::new((self.not_signed_in(path, &[], &label), label))),
         }
     }
 
@@ -526,7 +526,7 @@ impl AppState {
             .filter(|s| !s.expired)
             .and_then(|s| self.jar.cookies(&s.key).ok());
         let (call, had_session) = match cookies {
-            None => (not_signed_in(&path, &[], &label), false),
+            None => (self.not_signed_in(&path, &[], &label), false),
             Some(cookies) => {
                 self.note_use(account_id);
                 let call = crate::ebapi::in_lane(
@@ -645,10 +645,10 @@ impl AppState {
             .map(|s| s.label.clone())
             .unwrap_or_else(|| self.label_of(account_id));
         let (call, had_session) = match session.filter(|s| !s.expired) {
-            None => (not_signed_in(path, query, &label), false),
+            None => (self.not_signed_in(path, query, &label), false),
             Some(session) => match self.jar.cookies(&session.key) {
                 Err(e) => {
-                    let mut call = not_signed_in(path, query, &session.label);
+                    let mut call = self.not_signed_in(path, query, &session.label);
                     call.error = Some(format!(
                         "De sessie van {} is niet te lezen: {e}",
                         session.label
@@ -697,10 +697,10 @@ impl AppState {
             .map(|s| s.label.clone())
             .unwrap_or_else(|| self.label_of(account_id));
         let (mut call, had_session) = match session.filter(|s| !s.expired) {
-            None => (not_signed_in("auth", &[], &label), false),
+            None => (self.not_signed_in("auth", &[], &label), false),
             Some(session) => match self.jar.cookies(&session.key) {
                 Err(e) => {
-                    let mut call = not_signed_in("auth", &[], &session.label);
+                    let mut call = self.not_signed_in("auth", &[], &session.label);
                     call.error = Some(format!(
                         "De sessie van {} is niet te lezen: {e}",
                         session.label
@@ -856,6 +856,10 @@ impl AppState {
         let _ = self.events.send(AppEvent::SessionsChanged);
     }
 
+    fn not_signed_in(&self, path: &str, query: &[(String, String)], label: &str) -> ApiCall {
+        not_signed_in(path, query, label, self.chat_approval())
+    }
+
     fn label_of(&self, account_id: Uuid) -> String {
         self.accounts
             .get(account_id)
@@ -869,7 +873,7 @@ pub fn classic_key(key: &str) -> String {
     format!("{key}#classic")
 }
 
-fn not_signed_in(path: &str, query: &[(String, String)], label: &str) -> ApiCall {
+fn not_signed_in(path: &str, query: &[(String, String)], label: &str, headless: bool) -> ApiCall {
     ApiCall {
         method: "GET",
         path: path.to_owned(),
@@ -879,9 +883,14 @@ fn not_signed_in(path: &str, query: &[(String, String)], label: &str) -> ApiCall
         bytes: 0,
         rows: None,
         json: None,
-        error: Some(format!(
-            "Niet ingelogd bij {label}. Log in met de tool inloggen, of via EB MCP in de menubalk."
-        )),
+        // On the gateway (chat approval) there is no menu-bar app to point at.
+        error: Some(if headless {
+            format!("Niet ingelogd bij {label}. Log in met de tool inloggen.")
+        } else {
+            format!(
+                "Niet ingelogd bij {label}. Log in met de tool inloggen, of via EB MCP in de menubalk."
+            )
+        }),
     }
 }
 
@@ -934,8 +943,22 @@ mod tests {
         let call = state
             .api_get(Uuid::new_v4(), "relatie/gridtable", &[], None, "test")
             .await;
-        assert!(call.error.unwrap().starts_with("Niet ingelogd bij"));
+        let error = call.error.unwrap();
+        assert!(error.starts_with("Niet ingelogd bij"));
+        assert!(error.contains("menubalk"));
         assert_eq!(call.status, 0);
+    }
+
+    #[tokio::test]
+    async fn on_the_gateway_the_sign_in_hint_names_no_menu_bar() {
+        let state = state_with(Arc::new(FakeJar::default()), "http://127.0.0.1:9/v1/api/");
+        state.set_chat_approval(true);
+        let call = state
+            .api_get(Uuid::new_v4(), "relatie/gridtable", &[], None, "test")
+            .await;
+        let error = call.error.unwrap();
+        assert!(error.starts_with("Niet ingelogd bij"));
+        assert!(!error.contains("menubalk"));
     }
 
     #[test]
