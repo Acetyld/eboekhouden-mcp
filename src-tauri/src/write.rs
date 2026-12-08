@@ -2974,7 +2974,7 @@ pub struct AbonnementToevoegenArgs {
     pub niet_factureren: Option<bool>,
     /// E-mailsjabloon voor facturen (id uit emailsjablonen), waarmee e-Boekhouden de facturen van dit abonnement mailt.
     pub email_sjabloon_id: Option<u64>,
-    /// Automatisch factureren, verwerken en versturen: e-Boekhouden maakt op de prolongatiedatum zelf de factuur, verwerkt hem en mailt hem met het e-mailsjabloon. Aan kan alleen met een e-mailsjabloon.
+    /// Automatisch factureren, verwerken en versturen: e-Boekhouden maakt op de prolongatiedatum zelf de factuur, verwerkt hem en mailt hem met het e-mailsjabloon. Aan kan alleen met een e-mailsjabloon. Aanzetten vraagt altijd akkoord, omdat e-Boekhouden daarna zelf facturen mailt.
     pub automatisch: Option<bool>,
     /// Opmerking bij het abonnement (alleen intern, komt niet op de factuur).
     pub opmerking: Option<String>,
@@ -3122,7 +3122,7 @@ pub struct AbonnementWijzigenArgs {
     pub niet_factureren: Option<bool>,
     /// E-mailsjabloon voor facturen (id uit emailsjablonen), waarmee e-Boekhouden de facturen van dit abonnement mailt. 0 haalt het weg.
     pub email_sjabloon_id: Option<u64>,
-    /// Automatisch factureren, verwerken en versturen: e-Boekhouden maakt op de prolongatiedatum zelf de factuur, verwerkt hem en mailt hem met het e-mailsjabloon. Aan kan alleen met een e-mailsjabloon.
+    /// Automatisch factureren, verwerken en versturen: e-Boekhouden maakt op de prolongatiedatum zelf de factuur, verwerkt hem en mailt hem met het e-mailsjabloon. Aan kan alleen met een e-mailsjabloon. Aanzetten vraagt altijd akkoord, omdat e-Boekhouden daarna zelf facturen mailt.
     pub automatisch: Option<bool>,
     /// Opmerking bij het abonnement (alleen intern, komt niet op de factuur). Een lege tekst haalt hem weg; weglaten laat hem staan.
     pub opmerking: Option<String>,
@@ -3142,6 +3142,20 @@ pub struct AbonnementWijzigenArgs {
 
 /// `email_naam` is the name of `args.email_sjabloon_id` when that is set above 0, checked by the caller against the
 /// invoice e-mail templates.
+fn abonnement_is_automatisch(now: &Value) -> bool {
+    now.get("autoVerwerk")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// Whether a call turns "Automatisch factureren, verwerken en versturen" on, for a new subscription (`now` is
+/// `None`) or one that did not have it. From then on e-Boekhouden mails invoices by itself, so this always asks
+/// for approval (`Kind::Heavy`), also on an account that books without it. Turning it off, or leaving it on,
+/// sends nothing new out and stays an ordinary change.
+pub fn abonnement_gaat_zelf_mailen(automatisch: Option<bool>, now: Option<&Value>) -> bool {
+    automatisch == Some(true) && !now.is_some_and(abonnement_is_automatisch)
+}
+
 pub fn abonnement_gewijzigd(
     args: &AbonnementWijzigenArgs,
     now: &Value,
@@ -3251,10 +3265,7 @@ pub fn abonnement_gewijzigd(
         email = new;
         changed = true;
     }
-    let old_automatisch = now
-        .get("autoVerwerk")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let old_automatisch = abonnement_is_automatisch(now);
     if let Some(automatisch) = args.automatisch.filter(|a| *a != old_automatisch) {
         lines.push(line(
             "Automatisch factureren, verwerken en versturen",
@@ -4792,6 +4803,33 @@ mod tests {
         );
         args.prolongatie = Some("2026-10-01".into());
         assert!(abonnement_gewijzigd(&args, &now, &extra, &json!([]), None, &books()).is_err());
+    }
+
+    #[test]
+    fn only_turning_automatic_invoicing_on_makes_e_boekhouden_mail_by_itself() {
+        let off = json!({"autoVerwerk": false});
+        let on = json!({"autoVerwerk": true});
+        // A new subscription, and one that did not have it or does not say.
+        assert!(abonnement_gaat_zelf_mailen(Some(true), None));
+        assert!(abonnement_gaat_zelf_mailen(Some(true), Some(&off)));
+        assert!(abonnement_gaat_zelf_mailen(Some(true), Some(&json!({}))));
+        // Already on, turned off, or not named: nothing new goes out.
+        assert!(!abonnement_gaat_zelf_mailen(Some(true), Some(&on)));
+        assert!(!abonnement_gaat_zelf_mailen(Some(false), Some(&on)));
+        assert!(!abonnement_gaat_zelf_mailen(Some(false), None));
+        assert!(!abonnement_gaat_zelf_mailen(None, Some(&on)));
+        assert!(!abonnement_gaat_zelf_mailen(None, None));
+        // What approval then makes of it: a change that never goes without the user's yes.
+        for tool in ["abonnement_toevoegen", "abonnement_wijzigen"] {
+            assert_eq!(
+                crate::accounts::Kind::of(tool, true),
+                crate::accounts::Kind::Heavy
+            );
+            assert_eq!(
+                crate::accounts::Kind::Heavy.most(),
+                crate::accounts::Level::Ask
+            );
+        }
     }
 
     #[test]
