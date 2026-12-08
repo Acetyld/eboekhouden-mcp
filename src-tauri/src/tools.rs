@@ -423,10 +423,12 @@ pub struct MutatieArgs {
 pub struct ArchiefUploadenArgs {
     /// Volledig pad van het bestand op de computer waar EB MCP draait, bijvoorbeeld /Users/naam/Downloads/bon.pdf. Hoogstens 5 MB. Of geef inhoud_base64.
     pub pad: Option<String>,
-    /// Het bestand zelf in base64 (hoogstens 5 MB), in plaats van pad: voor een bestand dat niet op die computer staat, zoals een bijlage uit de chat. Geef dan ook naam, met extensie.
+    /// Het bestand zelf in base64 (hoogstens 5 MB), in plaats van pad: alleen voor een heel klein bestand. Gebruik anders upload_id. Geef dan ook naam, met extensie.
     pub inhoud_base64: Option<String>,
     /// Naam in het archief (standaard de bestandsnaam; verplicht bij inhoud_base64).
     pub naam: Option<String>,
+    /// Een bestand dat via de uploaddienst van de gateway binnenkwam (uploads.link_maken met doel eboekhouden, dan curl), in plaats van pad of inhoud_base64. De beste manier voor een bestand dat niet op de server staat: typ het nooit uit in base64.
+    pub upload_id: Option<String>,
     /// Id van de map in het digitaal archief (standaard de Basismap).
     pub map_id: Option<u64>,
     /// Mutatienummer om het bestand meteen aan te koppelen.
@@ -4246,11 +4248,23 @@ impl EbMcp {
                 };
                 // The attachment is read before the user is asked anything: a wrong path or a file that is too
                 // big is refused now, not after the booking.
-                let bijlage = match (args.bijlage.as_deref(), args.bijlage_base64.as_deref()) {
+                crate::upload::only_one(
+                    args.bijlage.as_deref(),
+                    args.bijlage_base64.as_deref(),
+                    args.bijlage_upload_id.as_deref(),
+                )?;
+                let uploaded = match args.bijlage_upload_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(id) => Some((id.to_owned(), crate::upload::fetch(id).await?)),
+                    None => None,
+                };
+                let (inhoud, naam) = match &uploaded {
+                    Some((_, f)) => (Some(f.base64.as_str()), Some(args.bijlage_naam.as_deref().unwrap_or(&f.naam))),
+                    None => (args.bijlage_base64.as_deref(), args.bijlage_naam.as_deref()),
+                };
+                let bijlage = match (args.bijlage.as_deref(), inhoud) {
                     (None, None) => None,
                     (pad, inhoud) => {
-                        let (name, data, size, file) =
-                            read_upload_from(pad, inhoud, args.bijlage_naam.as_deref())?;
+                        let (name, data, size, file) = read_upload_from(pad, inhoud, naam)?;
                         // Akkoord shows the file that goes along, as it does for an upload.
                         run.attach(file);
                         Some((name, data, size))
@@ -4265,6 +4279,9 @@ impl EbMcp {
                             size.div_ceil(1024)
                         ),
                     ));
+                }
+                if let Some((id, f)) = &uploaded {
+                    built.lines.push(line("Upload", f.line(id)));
                 }
                 this.approve(&run, TOOL, &built, false).await?;
                 let mut booked = this
@@ -4347,17 +4364,24 @@ impl EbMcp {
         const TOOL: &str = "archief_uploaden";
         let account = args.account.clone();
         self.write_tool(&context, TOOL, account.as_deref(), args, "Bestand geüpload", move |this, run, args| async move {
-            let (name, data, size, file) = read_upload_from(
-                args.pad.as_deref(),
-                args.inhoud_base64.as_deref(),
-                args.naam.as_deref(),
-            )?;
+            crate::upload::only_one(args.pad.as_deref(), args.inhoud_base64.as_deref(), args.upload_id.as_deref())?;
+            let uploaded = match args.upload_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(id) => Some((id.to_owned(), crate::upload::fetch(id).await?)),
+                None => None,
+            };
+            let (inhoud, naam) = match &uploaded {
+                Some((_, f)) => (Some(f.base64.as_str()), Some(args.naam.as_deref().unwrap_or(&f.naam))),
+                None => (args.inhoud_base64.as_deref(), args.naam.as_deref()),
+            };
+            let (name, data, size, file) = read_upload_from(args.pad.as_deref(), inhoud, naam)?;
             run.attach(file);
+            let bron = match (&uploaded, args.pad.as_deref()) {
+                (Some((id, f)), _) => format!("via de uploaddienst, {}", f.line(id)),
+                (None, Some(pad)) => pad.trim().to_owned(),
+                (None, None) => "meegestuurd in de aanroep".to_owned(),
+            };
             let mut lines = vec![
-                line(
-                    "Bestand",
-                    args.pad.as_deref().map_or("meegestuurd in de aanroep", str::trim),
-                ),
+                line("Bestand", bron),
                 line("Naam in het archief", &name),
                 line("Grootte", format!("{} kB", size.div_ceil(1024))),
                 line("Map", args.map_id.map_or("Basismap".to_owned(), |id| format!("id {id}"))),
@@ -6214,7 +6238,7 @@ const CHAT_INSTRUCTIONS: &str = "Leest de boekhouding in e-Boekhouden van de acc
      Een geïmporteerde bankregel verwerken kan: bankregels geeft de onverwerkte regels met hun id, en mutatie_toevoegen met bankregel_id boekt de mutatie en verwerkt de regel in één keer, bij elke soort, ook een factuurbetaling. Boek geld van een bankregel nooit zonder bankregel_id: dan blijft de regel open staan en dreigt een dubbele boeking. \
      Een verkoopfactuur die gemaakt is maar nog niet verwerkt (verwerkt leeg bij facturen) heeft nog geen mutatie, dus een betaling kan er niet aan gekoppeld worden: verwerk hem eerst met factuur_verwerken. \
      Kan een bankregel nog niet geboekt worden (bijvoorbeeld omdat de factuur nog ontbreekt), zet er dan een opmerking bij met bankregel_opmerking_wijzigen, zoals \"wacht op factuur\". \
-     Tools met een pad (een bijlage bij mutatie_toevoegen, archief_uploaden, afschrift_inlezen) lezen dat pad op de server, niet op de computer van de gebruiker, en bestanden die een tool opslaat (bijlage_downloaden, pdf's) komen op de server terecht: gebruik die alleen als de gebruiker weet dat het bestand daar staat. Een bon of factuur uit het archief bekijk je met bijlage_bekijken. Een bestand uit de chat (een bon, factuur of csv-afschrift) geef je mee in de aanroep zelf, in base64: bijlage_base64 met bijlage_naam bij mutatie_toevoegen, inhoud_base64 met naam bij archief_uploaden en afschrift_inlezen. \
+     Tools met een pad (een bijlage bij mutatie_toevoegen, archief_uploaden, afschrift_inlezen) lezen dat pad op de server, niet op de computer van de gebruiker, en bestanden die een tool opslaat (bijlage_downloaden, pdf's) komen op de server terecht: gebruik die alleen als de gebruiker weet dat het bestand daar staat. Een bon of factuur uit het archief bekijk je met bijlage_bekijken. Een bestand uit de chat of van de computer van de gebruiker (een bon, factuur of csv-afschrift) stuur je via de uploaddienst: vraag uploads.link_maken(doel=\"eboekhouden\", naam, grootte), zet het bestand er met het curl-commando uit het antwoord heen en geef het upload_id mee: bijlage_upload_id bij mutatie_toevoegen, upload_id bij archief_uploaden en afschrift_inlezen. Typ een bestand nooit zelf uit in base64; bijlage_base64 en inhoud_base64 zijn alleen voor heel kleine bestanden. \
      Een btw-aangifte, ICP-opgave of suppletie versturen, indienen of betalen kan EB MCP niet: dat doet de gebruiker zelf. Wel kan btwaangifte_betaallink de iDEAL-link van een verstuurde aangifte opzoeken: toon die link aan de gebruiker om zelf te openen, open of volg hem nooit zelf. \
      Is een account niet ingelogd of is zijn sessie verlopen, log het dan in met inloggen: de server heeft de inloggegevens zelf en jij ziet ze nooit. Mislukt dat, probeer het niet telkens opnieuw: herhaalde mislukte pogingen kunnen het account bij e-Boekhouden blokkeren. Vraagt e-Boekhouden om een bevestiging per mail (inloggen vanaf een nieuwe plek), zeg dat dan tegen de gebruiker. \
      Staat er meer dan één account in EB MCP, dan moet elke tool de account-parameter meekrijgen; status zegt welke accounts er zijn.";

@@ -20,6 +20,7 @@ mod signin;
 mod state;
 mod statement;
 mod tools;
+mod upload;
 mod write;
 
 #[cfg(feature = "app")]

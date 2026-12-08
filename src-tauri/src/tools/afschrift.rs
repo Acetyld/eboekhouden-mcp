@@ -53,6 +53,8 @@ pub struct AfschriftInlezenArgs {
     pub inhoud_base64: Option<String>,
     /// Naam van het bestand, met extensie (verplicht bij inhoud_base64).
     pub naam: Option<String>,
+    /// Een csv dat via de uploaddienst van de gateway binnenkwam (uploads.link_maken met doel eboekhouden, dan curl), in plaats van pad of inhoud_base64.
+    pub upload_id: Option<String>,
     /// Code van de grootboekrekening waarop het afschrift wordt ingelezen, bijvoorbeeld "1010" of "1820". Alleen een rekening die e-Boekhouden bij Digitaal afschrift uploaden aanbiedt (bank, giro, creditcard).
     pub rekening: String,
     /// Regels die volgens jou niet mee hoeven, als voorstel: de gebruiker ziet elke regel in EB MCP, zet een regel aan of uit en beslist zelf. Elke regel let op één ding.
@@ -325,11 +327,28 @@ impl EbMcp {
             args,
             "Afschrift ingelezen; data.ingelezen is het aantal nieuwe bankregels",
             move |this, run, args| async move {
-                let (name, bytes) = read_statement(
+                crate::upload::only_one(
                     args.pad.as_deref(),
                     args.inhoud_base64.as_deref(),
-                    args.naam.as_deref(),
+                    args.upload_id.as_deref(),
                 )?;
+                let uploaded = match args
+                    .upload_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(id) => Some(crate::upload::fetch(id).await?),
+                    None => None,
+                };
+                let (inhoud, naam) = match &uploaded {
+                    Some(f) => (
+                        Some(f.base64.as_str()),
+                        Some(args.naam.as_deref().unwrap_or(&f.naam)),
+                    ),
+                    None => (args.inhoud_base64.as_deref(), args.naam.as_deref()),
+                };
+                let (name, bytes) = read_statement(args.pad.as_deref(), inhoud, naam)?;
                 let ledgers = ledgers_of(
                     &this
                         .fetch(&run, "grootboekrekening/bankgiro", Vec::new())
@@ -483,6 +502,7 @@ mod tests {
         AfschriftInlezenArgs {
             pad: Some("/tmp/kaart.csv".into()),
             inhoud_base64: None,
+            upload_id: None,
             naam: None,
             rekening: "1820".into(),
             overslaan: None,

@@ -536,12 +536,14 @@ pub struct MutatieToevoegenArgs {
     pub boekstuk: Option<String>,
     /// Id van een onverwerkte bankregel (uit bankregels): die is daarmee verwerkt. EB MCP zoekt de regel eerst op en weigert een id dat niet (meer) bij de onverwerkte regels staat. Zonder omschrijving krijgt de boeking de tekst van de bankregel.
     pub bankregel_id: Option<u64>,
-    /// Volledig pad van een bestand op de computer waar EB MCP draait (de factuur of bon, hoogstens 5 MB): na de boeking zet EB MCP het in het digitaal archief (Basismap) en koppelt het aan de nieuwe mutatie, met hetzelfde akkoord. Zelfde regels als archief_uploaden. Of geef bijlage_base64.
+    /// Volledig pad van een bestand op de computer waar EB MCP draait (de factuur of bon, hoogstens 5 MB): na de boeking zet EB MCP het in het digitaal archief (Basismap) en koppelt het aan de nieuwe mutatie, met hetzelfde akkoord. Zelfde regels als archief_uploaden. Of geef bijlage_upload_id (aanbevolen voor een bestand uit de chat of van je eigen computer) of bijlage_base64.
     pub bijlage: Option<String>,
-    /// De bijlage zelf in base64 (hoogstens 5 MB), in plaats van bijlage: voor een bestand dat niet op die computer staat, zoals een bon uit de chat. Geef dan ook bijlage_naam, met extensie.
+    /// De bijlage zelf in base64 (hoogstens 5 MB), in plaats van bijlage: alleen voor een heel klein bestand. Gebruik anders bijlage_upload_id. Geef dan ook bijlage_naam, met extensie.
     pub bijlage_base64: Option<String>,
     /// Naam van de bijlage in het archief. Standaard de bestandsnaam; verplicht bij bijlage_base64.
     pub bijlage_naam: Option<String>,
+    /// Een bestand dat via de uploaddienst van de gateway binnenkwam (uploads.link_maken met doel eboekhouden, dan curl), in plaats van bijlage of bijlage_base64. De beste manier voor een bon of factuur die niet op de server staat: typ hem nooit uit in base64.
+    pub bijlage_upload_id: Option<String>,
     /// Naam van het account in EB MCP, zoals status hem noemt. Verplicht zodra er meer dan één account in EB MCP staat.
     pub account: Option<String>,
 }
@@ -3489,6 +3491,7 @@ mod tests {
             bijlage: None,
             bijlage_naam: None,
             bijlage_base64: None,
+            bijlage_upload_id: None,
             account: None,
         }
     }
