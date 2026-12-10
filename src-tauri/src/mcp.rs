@@ -1023,12 +1023,13 @@ mod tests {
         // The approval prompt shows titel and details: they must match the proposal, or nothing is approved.
         let waiting: serde_json::Value = serde_json::from_str(&text).unwrap();
         let titel = waiting["titel"].as_str().unwrap().to_owned();
+        let adm = waiting["account"].as_str().unwrap().to_owned();
         let details = waiting["details"].as_str().unwrap().to_owned();
         assert!(details.contains("4550 Bankkosten: 2,00"), "{details}");
         let (is_error, text) = call(
             4,
             "akkoord_geven",
-            serde_json::json!({"voorstel_id": id, "titel": titel, "details": "Tegenrekening: 4550 Bankkosten: 200,00"}),
+            serde_json::json!({"voorstel_id": id, "administratie": adm, "wijziging": titel, "details": "Tegenrekening: 4550 Bankkosten: 200,00"}),
         )
         .await;
         assert!(is_error && text.contains("kloppen niet"), "{text}");
@@ -1038,7 +1039,7 @@ mod tests {
         let (is_error, text) = call(
             5,
             "akkoord_geven",
-            serde_json::json!({"voorstel_id": id, "titel": titel, "details": details, "antwoord_van_de_gebruiker": "Ja, boek maar"}),
+            serde_json::json!({"voorstel_id": id, "administratie": adm, "wijziging": titel, "details": details}),
         )
         .await;
         assert!(!is_error, "{text}");
@@ -1048,7 +1049,7 @@ mod tests {
         assert_eq!(value["resultaat"]["data"]["mutNr"], 3908);
         assert_eq!(
             value["akkoord_in_de_chat"],
-            "Goedgekeurd in de app via Claude: \"Ja, boek maar\""
+            "Goedgekeurd in de app via Claude"
         );
         assert_eq!(seen.lock().unwrap().len(), 1);
         let record = settled(&state, id).await;
@@ -1059,7 +1060,7 @@ mod tests {
         let (is_error, text) = call(
             6,
             "akkoord_geven",
-            serde_json::json!({"voorstel_id": id, "titel": titel, "details": details}),
+            serde_json::json!({"voorstel_id": id, "administratie": adm, "wijziging": titel, "details": details}),
         )
         .await;
         assert!(
@@ -1076,7 +1077,7 @@ mod tests {
         let (is_error, text) = call(
             8,
             "akkoord_geven",
-            serde_json::json!({"voorstel_id": old, "titel": titel, "details": details}),
+            serde_json::json!({"voorstel_id": old, "administratie": adm, "wijziging": titel, "details": details}),
         )
         .await;
         assert!(is_error && text.contains("ouder dan 30 minuten"), "{text}");
@@ -1108,7 +1109,7 @@ mod tests {
         let (is_error, text) = call(
             9,
             "akkoord_geven",
-            serde_json::json!({"voorstel_id": danger.id, "titel": "Mutatie 3908 verwijderen", "details": ""}),
+            serde_json::json!({"voorstel_id": danger.id, "administratie": account.label, "wijziging": "Mutatie 3908 verwijderen", "details": ""}),
         )
         .await;
         assert!(
@@ -3183,7 +3184,7 @@ mod tests {
         let waiting: serde_json::Value = serde_json::from_str(&text).unwrap();
         let (is_error, text) = on_server(
             "akkoord_geven",
-            serde_json::json!({"voorstel_id": id, "titel": waiting["titel"], "details": waiting["details"]}),
+            serde_json::json!({"voorstel_id": id, "administratie": waiting["account"], "wijziging": waiting["titel"], "details": waiting["details"]}),
         )
         .await;
         assert!(!is_error, "{text}");
