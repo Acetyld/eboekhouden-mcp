@@ -857,7 +857,7 @@ impl AppState {
     }
 
     fn not_signed_in(&self, path: &str, query: &[(String, String)], label: &str) -> ApiCall {
-        not_signed_in(path, query, label, self.chat_approval())
+        not_signed_in(path, query, label, self.headless())
     }
 
     fn label_of(&self, account_id: Uuid) -> String {
@@ -883,7 +883,7 @@ fn not_signed_in(path: &str, query: &[(String, String)], label: &str, headless: 
         bytes: 0,
         rows: None,
         json: None,
-        // On the gateway (chat approval) there is no menu-bar app to point at.
+        // On a server there is no menu-bar app to point at.
         error: Some(if headless {
             format!("Niet ingelogd bij {label}. Log in met de tool inloggen.")
         } else {
@@ -952,7 +952,8 @@ mod tests {
     #[tokio::test]
     async fn on_the_gateway_the_sign_in_hint_names_no_menu_bar() {
         let state = state_with(Arc::new(FakeJar::default()), "http://127.0.0.1:9/v1/api/");
-        state.set_chat_approval(true);
+        // With or without Akkoord in de chat: a server has no menu bar.
+        state.set_headless();
         let call = state
             .api_get(Uuid::new_v4(), "relatie/gridtable", &[], None, "test")
             .await;

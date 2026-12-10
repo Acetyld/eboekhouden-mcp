@@ -1624,7 +1624,8 @@ impl EbMcp {
         let rights = run.account.rights;
         let kinds = [Kind::of(tool, false), Kind::of(tool, true)];
         if kinds.iter().all(|&k| rights.level(k) == Level::Off) {
-            let message = refusal(&run.account.label, rights, kinds[0], self.state.chat_approval()).unwrap_or_default();
+            let message = refusal(&run.account.label, rights, kinds[0], self.state.headless())
+                .unwrap_or_default();
             return Err(self.refuse(run, message));
         }
         Ok(run)
@@ -2014,7 +2015,7 @@ impl EbMcp {
                 ));
             }
         };
-        if let Some(message) = refusal(&run.account.label, rights, kind, self.state.chat_approval()) {
+        if let Some(message) = refusal(&run.account.label, rights, kind, self.state.headless()) {
             return Err(Halt::Refused(message));
         }
         let ask = Ask {
@@ -3536,7 +3537,7 @@ impl EbMcp {
                 "Nog niemand ingelogd. Log een account in met de tool inloggen, of vraag de gebruiker in te loggen via EB MCP in de menubalk."
             } else if can_write {
                 "Per account staat bij rechten wat er mag, per soort wijziging: boeken_en_wijzigen (toevoegen en wijzigen), verwijderen, versturen (mail, Peppol, het incassobestand, een betaalbestand, een bericht of opdracht aan de accountant) en ingrijpend (crediteren, in bulk factureren of boeken, afboeken, open posten verrekenen, de beginbalans, bedrijfsgegevens, een btw-aangifte verwerken). Elk staat op uit (de tool weigert), met akkoord (de gebruiker keurt elke wijziging goed in EB MCP) of zonder akkoord; versturen en ingrijpend gaan nooit zonder akkoord. Een wijziging die op akkoord wacht geeft status wacht en een voorstel_id terug, en akkoord_status geeft later de uitkomst; heeft de gebruiker wachten in de aanroep aangezet, dan blijft de aanroep eerst open tot hij beslist (hooguit een paar minuten). wacht_op_akkoord zegt hoe het nu staat."
-            } else if self.state.chat_approval() {
+            } else if self.state.headless() {
                 "Alleen lezen: schrijven staat voor elk account uit. De gebruiker kan het per account aanzetten in de rechten van het account in EB MCP op de gateway (accounts.json op de server)."
             } else {
                 "Alleen lezen: schrijven staat voor elk account uit. De gebruiker kan het per account aanzetten in EB MCP onder Accounts."
@@ -3805,7 +3806,7 @@ impl EbMcp {
         if !self.state.start_sign_in(id) {
             return Ok(self.fail(
                 run,
-                if self.state.chat_approval() {
+                if self.state.headless() {
                     "EB MCP kan nu geen aanmelding starten. Probeer het niet telkens opnieuw; meld het aan de gebruiker.".into()
                 } else {
                     "EB MCP kan nu geen aanmelding starten. Vraag de gebruiker in te loggen via EB MCP in de menubalk.".into()
@@ -3842,7 +3843,7 @@ impl EbMcp {
                     .message
                     .unwrap_or_else(|| "e-Boekhouden gaf geen reden".into());
                 // On the gateway there is no window with Accounts to send the user to.
-                let next = if self.state.chat_approval() {
+                let next = if self.state.headless() {
                     "meld de fout aan de gebruiker"
                 } else {
                     "laat de gebruiker in EB MCP onder Accounts kijken"
