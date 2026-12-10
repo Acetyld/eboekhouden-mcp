@@ -1000,6 +1000,10 @@ mod tests {
             tools.contains("\"akkoord_geven\""),
             "the server offers akkoord_geven"
         );
+        assert!(
+            tools.contains("\"anthropic/requiresUserInteraction\":true"),
+            "akkoord_geven asks the user in the client: {tools}"
+        );
 
         let booking = serde_json::json!({
             "soort": "geld_uitgegeven", "datum": "2026-11-06", "rekening": "1010", "omschrijving": "Parkeergarage",
@@ -1016,24 +1020,25 @@ mod tests {
             "nothing goes out before the yes"
         );
 
-        // Without the user's words nothing is approved.
+        // The approval prompt shows titel and details: they must match the proposal, or nothing is approved.
+        let waiting: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let titel = waiting["titel"].as_str().unwrap().to_owned();
+        let details = waiting["details"].as_str().unwrap().to_owned();
+        assert!(details.contains("4550 Bankkosten: 2,00"), "{details}");
         let (is_error, text) = call(
             4,
             "akkoord_geven",
-            serde_json::json!({"voorstel_id": id, "antwoord_van_de_gebruiker": "  "}),
+            serde_json::json!({"voorstel_id": id, "titel": titel, "details": "Tegenrekening: 4550 Bankkosten: 200,00"}),
         )
         .await;
-        assert!(
-            is_error && text.contains("Geef het antwoord van de gebruiker mee"),
-            "{text}"
-        );
+        assert!(is_error && text.contains("kloppen niet"), "{text}");
         assert!(seen.lock().unwrap().is_empty());
 
         // The user's yes: the change runs and the answer is its outcome.
         let (is_error, text) = call(
             5,
             "akkoord_geven",
-            serde_json::json!({"voorstel_id": id, "antwoord_van_de_gebruiker": "Ja, boek maar"}),
+            serde_json::json!({"voorstel_id": id, "titel": titel, "details": details, "antwoord_van_de_gebruiker": "Ja, boek maar"}),
         )
         .await;
         assert!(!is_error, "{text}");
@@ -1043,7 +1048,7 @@ mod tests {
         assert_eq!(value["resultaat"]["data"]["mutNr"], 3908);
         assert_eq!(
             value["akkoord_in_de_chat"],
-            "Akkoord in de chat via Claude: \"Ja, boek maar\""
+            "Goedgekeurd in de app via Claude: \"Ja, boek maar\""
         );
         assert_eq!(seen.lock().unwrap().len(), 1);
         let record = settled(&state, id).await;
@@ -1054,7 +1059,7 @@ mod tests {
         let (is_error, text) = call(
             6,
             "akkoord_geven",
-            serde_json::json!({"voorstel_id": id, "antwoord_van_de_gebruiker": "ja"}),
+            serde_json::json!({"voorstel_id": id, "titel": titel, "details": details}),
         )
         .await;
         assert!(
@@ -1071,7 +1076,7 @@ mod tests {
         let (is_error, text) = call(
             8,
             "akkoord_geven",
-            serde_json::json!({"voorstel_id": old, "antwoord_van_de_gebruiker": "ja"}),
+            serde_json::json!({"voorstel_id": old, "titel": titel, "details": details}),
         )
         .await;
         assert!(is_error && text.contains("ouder dan 30 minuten"), "{text}");
@@ -1103,7 +1108,7 @@ mod tests {
         let (is_error, text) = call(
             9,
             "akkoord_geven",
-            serde_json::json!({"voorstel_id": danger.id, "antwoord_van_de_gebruiker": "ja, verwijder maar"}),
+            serde_json::json!({"voorstel_id": danger.id, "titel": "Mutatie 3908 verwijderen", "details": ""}),
         )
         .await;
         assert!(
@@ -3175,9 +3180,10 @@ mod tests {
             on_server("mutatie_verwijderen", serde_json::json!({"nr": 16})).await;
         assert!(!is_error, "{text}");
         let id = waiting_id(&text);
+        let waiting: serde_json::Value = serde_json::from_str(&text).unwrap();
         let (is_error, text) = on_server(
             "akkoord_geven",
-            serde_json::json!({"voorstel_id": id, "antwoord_van_de_gebruiker": "ja, verwijder mutatie 16"}),
+            serde_json::json!({"voorstel_id": id, "titel": waiting["titel"], "details": waiting["details"]}),
         )
         .await;
         assert!(!is_error, "{text}");
