@@ -968,7 +968,7 @@ mod tests {
             .map(|v| v.to_str().unwrap().to_owned());
         let instructions = init.text().await.unwrap();
         assert!(
-            instructions.contains("AKKOORD GAAT VIA DE CHAT"),
+            instructions.contains("AKKOORD GEEFT DE GEBRUIKER IN ZIJN APP"),
             "{instructions}"
         );
         post(
@@ -1128,6 +1128,26 @@ mod tests {
         assert!(state.cannot_approve(true).is_none());
         state.set_chat_approval_danger(false);
 
+        // uitvoeren: one call, the approval prompt of the client is the yes, the change runs at once.
+        let (is_error, text) = call(
+            20,
+            "uitvoeren",
+            serde_json::json!({"actie": "mutatie_toevoegen", "gegevens": booking_again.clone()}),
+        )
+        .await;
+        assert!(!is_error, "{text}");
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["status"], "uitgevoerd", "{text}");
+        assert_eq!(value["akkoord_in_de_chat"], "Goedgekeurd in de app via Claude (uitvoeren)");
+        assert_eq!(seen.lock().unwrap().len(), 2, "uitvoeren sent it once");
+        let (is_error, text) = call(21, "uitvoeren", serde_json::json!({"actie": "bankregels", "gegevens": {}})).await;
+        assert!(is_error && text.contains("leest alleen"), "{text}");
+        let (is_error, text) = call(22, "uitvoeren", serde_json::json!({"actie": "akkoord_geven", "gegevens": {}})).await;
+        assert!(is_error && text.contains("niet via uitvoeren"), "{text}");
+        let (is_error, text) = call(23, "uitvoeren", serde_json::json!({"actie": "bestaat_niet", "gegevens": {}})).await;
+        assert!(is_error && text.contains("geen tool"), "{text}");
+        assert_eq!(seen.lock().unwrap().len(), 2);
+
         // Akkoord in de chat off: nobody can approve on a server, so a change that asks is refused at once
         // instead of waiting for a yes that cannot come.
         state.set_chat_approval(false);
@@ -1138,7 +1158,7 @@ mod tests {
             "{text}"
         );
         assert_eq!(state.approvals.count(), waiting, "no proposal was queued");
-        assert_eq!(seen.lock().unwrap().len(), 1, "nothing more went out");
+        assert_eq!(seen.lock().unwrap().len(), 2, "nothing more went out");
     }
 
     /// A server tells its AI client that nobody can approve there when Akkoord in de chat is off.
