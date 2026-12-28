@@ -1285,6 +1285,62 @@ async fn a_statement_shows_each_line_and_goes_out_as_shown() {
     assert_eq!(gezien[0].0, "POST importfile/uploadfile");
 }
 
+/// A rule that is off, has a kostenplaats or looks for an amount is shown so, also when e-Boekhouden gives those
+/// as text. One that does not read for certain gives no card.
+#[tokio::test]
+async fn an_import_rule_is_shown_as_it_books_or_not_at_all() {
+    use base64::Engine;
+    let inhoud = base64::engine::general_purpose::STANDARD
+        .encode("Transactiedatum,Omschrijving,Bedrag in EUR\n2026-10-17,CURSOR,\"-48,26\"\n");
+    let opdracht = json!({"actie": "afschrift_inlezen", "gegevens": {"naam": "kaart.csv", "inhoud_base64": inhoud, "rekening": "1010"}})
+        .to_string();
+    for (veld, waarde, ziet) in [
+        ("actief", json!("0"), Some("staat uit")),
+        ("actief", json!(0), Some("staat uit")),
+        ("actief", json!("false"), Some("staat uit")),
+        ("actief", json!("misschien"), None),
+        ("actief", json!(2), None),
+        ("actief", Value::Null, None),
+        ("kostenplaatsId", json!("12"), Some("kostenplaats 12")),
+        ("kostenplaatsId", json!(12), Some("kostenplaats 12")),
+        ("kostenplaatsId", json!("twaalf"), None),
+        ("kostenplaatsId", json!({"id": 12}), None),
+        ("mutatieBtwCode", json!(["GEEN"]), None),
+        ("bedragVan", json!(50), Some("vanaf € 50,00")),
+        ("bedragVan", json!("50"), Some("vanaf € 50,00")),
+        ("bedragVan", json!("veel"), None),
+    ] {
+        // A fresh one each time: together they would pass the sixty calls a minute.
+        let proef = Proef::new(Rights::ASK).await;
+        proef.nep.zet(
+            "grootboekrekening/bankgiro",
+            json!([{"id": 11, "code": "1010", "omschrijving": "Bank", "inactief": false}]),
+        );
+        let mut heel = json!({"id": 31, "mutatieBtwCode": "GEEN", "actief": 1, "kostenplaatsId": null, "bedragVan": null});
+        heel[veld] = waarde.clone();
+        proef.nep.zet(
+            "importregel/gridtable",
+            grid(
+                &["id", "omschrijving", "bedragVan", "tegenrekening"],
+                json!([[31, "CURSOR", heel["bedragVan"], "4550 Bankkosten"]]),
+            ),
+        );
+        proef.nep.zet("importregel/31", heel);
+        let kaart = proef.voorbeeld(&opdracht).await;
+        assert_eq!(kaart["ok"], ziet.is_some(), "{veld} {waarde} {kaart}");
+        let tekst = match ziet {
+            Some(_) => &kaart["delen"],
+            None => &kaart["fout"],
+        }
+        .to_string();
+        assert!(
+            tekst.contains(ziet.unwrap_or("onbekende vorm")),
+            "{veld} {waarde} {kaart}"
+        );
+        assert_eq!(proef.nep.gezien(), []);
+    }
+}
+
 fn factuur_73(proef: &Proef) {
     proef
         .state
@@ -1699,18 +1755,19 @@ async fn a_payment_file_with_fewer_payments_stays_here() {
     let opdracht = json!({"actie": "betaalbestand_maken", "gegevens": {"naar_bank": true, "map": dir.to_string_lossy(),
         "posten": [{"factuur": "F001", "relatie_id": 7}, {"factuur": "F002", "relatie_id": 7}]}})
     .to_string();
-    let betaling = |iban: &str| {
+    let betaling = |iban: &str, bedrag: &str| {
         format!(
-            "<CdtTrfTxInf><Amt><InstdAmt Ccy=\"EUR\">100.00</InstdAmt></Amt><CdtrAcct><Id><IBAN>{iban}</IBAN></Id></CdtrAcct></CdtTrfTxInf>"
+            "<CdtTrfTxInf><Amt><InstdAmt Ccy=\"EUR\">{bedrag}</InstdAmt></Amt><CdtrAcct><Id><IBAN>{iban}</IBAN></Id></CdtrAcct></CdtTrfTxInf>"
         )
     };
-    let bestand = |twee: &str| {
+    let bestand_met = |betalingen: &[(&str, &str)]| {
+        let betalingen: String = betalingen.iter().map(|(i, b)| betaling(i, b)).collect();
         json!(format!(
-            "<?xml version='1.0'?><Document><PmtInf><DbtrAcct><Id><IBAN>NL20INGB0001234567</IBAN></Id></DbtrAcct>{}{}</PmtInf></Document>",
-            betaling("NL91ABNA0417164300"),
-            betaling(twee)
+            "<?xml version='1.0'?><Document><PmtInf><DbtrAcct><Id><IBAN>NL20INGB0001234567</IBAN></Id></DbtrAcct>{betalingen}</PmtInf></Document>"
         ))
     };
+    const BAKKER: &str = "NL91ABNA0417164300";
+    let bestand = |twee: &str| bestand_met(&[(BAKKER, "100.00"), (twee, "100.00")]);
     let goed = bestand("NL91ABNA0417164300");
     for (aantal, xml, naar_bank) in [
         (1, goed.clone(), false),
@@ -1718,6 +1775,13 @@ async fn a_payment_file_with_fewer_payments_stays_here() {
         // The right number of payments, to another account; and a file that is not there.
         (2, bestand("NL20INGB0001234567"), false),
         (2, Value::Null, false),
+        // The same account and the same sum, but not the two payments of the card.
+        (2, bestand_met(&[(BAKKER, "200.00")]), false),
+        (
+            2,
+            bestand_met(&[(BAKKER, "50.00"), (BAKKER, "150.00")]),
+            false,
+        ),
     ] {
         let proef = Proef::new(Rights::ASK).await;
         let zet = |path: &str, value: Value| proef.nep.zet(path, value);

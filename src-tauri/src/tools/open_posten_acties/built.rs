@@ -945,13 +945,14 @@ pub(super) fn betaalbestand(
     })
 }
 
-/// Whether a SEPA payment file (pain.001) holds exactly these payments, in cents by IBAN, from this account. A file
-/// that cannot be read for certain does not.
+/// Whether a SEPA payment file (pain.001) holds exactly these payments, each with its IBAN and its cents, from this
+/// account. One payment for the sum of two is another file, and so is one that cannot be read for certain.
 pub(super) fn sepa_klopt(xml: &str, eigen: &str, verwacht: &[(String, i64)]) -> bool {
-    use std::collections::BTreeMap;
-    fn lees(xml: &str) -> Option<(Vec<String>, BTreeMap<String, i64>)> {
+    /// The accounts it is paid from, and each payment.
+    type Inhoud = (Vec<String>, Vec<(String, i64)>);
+    fn lees(xml: &str) -> Option<Inhoud> {
         let mut pad: Vec<String> = Vec::new();
-        let (mut van, mut naar) = (Vec::new(), BTreeMap::new());
+        let (mut van, mut naar) = (Vec::new(), Vec::new());
         let (mut iban, mut bedrag): (Option<String>, Option<i64>) = (None, None);
         for deel in xml.split('<').skip(1) {
             let (tag, tekst) = deel.split_once('>')?;
@@ -975,7 +976,7 @@ pub(super) fn sepa_klopt(xml: &str, eigen: &str, verwacht: &[(String, i64)]) -> 
                     return None;
                 }
                 if dicht == "CdtTrfTxInf" {
-                    *naar.entry(iban.take()?).or_insert(0) += bedrag.take()?;
+                    naar.push((iban.take()?, bedrag.take()?));
                 }
                 continue;
             }
@@ -1000,12 +1001,14 @@ pub(super) fn sepa_klopt(xml: &str, eigen: &str, verwacht: &[(String, i64)]) -> 
                 _ => {}
             }
         }
+        naar.sort();
         pad.is_empty().then_some((van, naar))
     }
-    let mut wil: BTreeMap<String, i64> = BTreeMap::new();
-    for (iban, cents) in verwacht {
-        *wil.entry(iban_schoon(iban)).or_insert(0) += cents;
-    }
+    let mut wil: Vec<(String, i64)> = verwacht
+        .iter()
+        .map(|(iban, cents)| (iban_schoon(iban), *cents))
+        .collect();
+    wil.sort();
     lees(xml).is_some_and(|(van, naar)| {
         !van.is_empty() && van.iter().all(|v| *v == iban_schoon(eigen)) && naar == wil
     })

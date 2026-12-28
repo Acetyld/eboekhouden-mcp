@@ -22,6 +22,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use super::inrichting::{optional, read_bool, read_f64, read_u64};
 use super::lezer::Wijziging;
 use super::*;
 use crate::stand::{Afloop, Lezing, Stand};
@@ -1487,45 +1488,44 @@ impl Lezer {
             .zip(&heel)
             .map(|(rij, heel)| {
                 let cel = |naam: &str| gelijk(rij, naam).and_then(scalair).unwrap_or_default();
+                // What does not read for certain gives no card: it would show another rule than the one that books.
+                let fout = |()| onleesbaar("importregel");
                 let bedrag = |naam: &str| {
-                    gelijk(rij, naam)
-                        .and_then(Value::as_f64)
-                        .filter(|b| *b != 0.0)
-                        .map(kaart::bedrag)
+                    optional(gelijk(rij, naam), read_f64)
+                        .map(|b| b.filter(|b| *b != 0.0).map(kaart::bedrag))
+                        .map_err(fout)
                 };
                 let mut zoekt: Vec<String> =
                     [cel("bijaf"), cel("omschrijving"), cel("omschrijving2")]
                         .into_iter()
                         .filter(|t| !t.is_empty())
                         .collect();
-                zoekt.extend(bedrag("bedragvan").map(|b| format!("vanaf {b}")));
-                zoekt.extend(bedrag("bedragtot").map(|b| format!("tot {b}")));
+                zoekt.extend(bedrag("bedragvan")?.map(|b| format!("vanaf {b}")));
+                zoekt.extend(bedrag("bedragtot")?.map(|b| format!("tot {b}")));
                 if zoekt.is_empty() {
                     zoekt.push(format!("importregel {}", cel("id")));
                 }
-                let actief = match gelijk(heel, "actief") {
-                    Some(Value::Bool(aan)) => *aan,
-                    Some(waarde) => waarde.as_f64() != Some(0.0),
-                    None => true,
-                };
-                if !actief {
+                let actief = gelijk(heel, "actief").and_then(read_bool);
+                if !actief.ok_or(()).map_err(fout)? {
                     zoekt.push("staat uit".to_owned());
                 }
                 let mut boekt = cel("tegenrekening");
-                let plaats = gelijk(heel, "kostenplaatsid").and_then(Value::as_u64);
+                let plaats = optional(gelijk(heel, "kostenplaatsid"), read_u64).map_err(fout)?;
                 if let Some(id) = plaats.filter(|id| *id > 0) {
                     boekt.push_str(&format!(", kostenplaats {id}"));
                 }
-                vec![
+                let btw = optional(gelijk(heel, "mutatiebtwcode"), |v| {
+                    v.as_str().map(str::to_owned).or_else(|| scalair(v))
+                })
+                .map_err(fout)?;
+                Ok(vec![
                     kaart::cel(&zoekt.join(", ")),
                     kaart::cel(&cel("mutatiesoort")),
                     kaart::cel(&boekt),
-                    gelijk(heel, "mutatiebtwcode")
-                        .and_then(scalair)
-                        .unwrap_or_default(),
-                ]
+                    btw.unwrap_or_default(),
+                ])
             })
-            .collect();
+            .collect::<Result<_, Halt>>()?;
         if regels.is_empty() {
             return Ok(vec![let_op("Er zijn nu geen automatische importregels.")]);
         }
