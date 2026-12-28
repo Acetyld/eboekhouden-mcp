@@ -945,6 +945,85 @@ pub(super) fn betaalbestand(
     })
 }
 
+/// Whether a SEPA payment file (pain.001) holds exactly these payments, each with its IBAN and its cents, from this
+/// account. One payment for the sum of two is another file, and so is one that cannot be read for certain.
+pub(super) fn sepa_klopt(xml: &str, eigen: &str, verwacht: &[(String, i64)]) -> bool {
+    /// The accounts it is paid from, and each payment.
+    type Inhoud = (Vec<String>, Vec<(String, i64)>);
+    fn lees(xml: &str) -> Option<Inhoud> {
+        let mut pad: Vec<String> = Vec::new();
+        let (mut van, mut naar) = (Vec::new(), Vec::new());
+        let (mut iban, mut bedrag): (Option<String>, Option<i64>) = (None, None);
+        for deel in xml.split('<').skip(1) {
+            let (tag, tekst) = deel.split_once('>')?;
+            if tag.starts_with('?') {
+                continue;
+            }
+            // A comment or CDATA could hide a payment from this reading.
+            if tag.starts_with('!') {
+                return None;
+            }
+            let naam = |tag: &str| {
+                let naam = tag
+                    .split([' ', '/', '\t', '\r', '\n'])
+                    .next()
+                    .unwrap_or_default();
+                naam.rsplit(':').next().unwrap_or_default().to_owned()
+            };
+            if let Some(dicht) = tag.strip_prefix('/') {
+                let dicht = naam(dicht);
+                if pad.pop()? != dicht {
+                    return None;
+                }
+                if dicht == "CdtTrfTxInf" {
+                    naar.push((iban.take()?, bedrag.take()?));
+                }
+                continue;
+            }
+            if tag.ends_with('/') {
+                continue;
+            }
+            pad.push(naam(tag));
+            let in_ = |naam: &str| pad.iter().any(|p| p == naam);
+            let tekst = tekst.trim();
+            match pad.last()?.as_str() {
+                "InstdAmt" if in_("CdtTrfTxInf") => {
+                    if !tag.contains("Ccy=\"EUR\"") || bedrag.replace(centen(tekst)?).is_some() {
+                        return None;
+                    }
+                }
+                "IBAN" if in_("CdtTrfTxInf") && in_("CdtrAcct") => {
+                    if iban.replace(iban_schoon(tekst)).is_some() {
+                        return None;
+                    }
+                }
+                "IBAN" if in_("DbtrAcct") => van.push(iban_schoon(tekst)),
+                _ => {}
+            }
+        }
+        naar.sort();
+        pad.is_empty().then_some((van, naar))
+    }
+    let mut wil: Vec<(String, i64)> = verwacht
+        .iter()
+        .map(|(iban, cents)| (iban_schoon(iban), *cents))
+        .collect();
+    wil.sort();
+    lees(xml).is_some_and(|(van, naar)| {
+        !van.is_empty() && van.iter().all(|v| *v == iban_schoon(eigen)) && naar == wil
+    })
+}
+
+/// "100.5" as 10050.
+fn centen(bedrag: &str) -> Option<i64> {
+    let (heel, deel) = bedrag.split_once('.').unwrap_or((bedrag, ""));
+    let cijfers = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    if heel.is_empty() || heel.len() > 12 || deel.len() > 2 || !cijfers(heel) || !cijfers(deel) {
+        return None;
+    }
+    format!("{heel}{deel:0<2}").parse().ok()
+}
+
 /// What e-Boekhouden answered on the export: the id of the file to download and how many betaalopdrachten went
 /// in, or its errors, with which nothing was exported (the web app says so in those words).
 pub(super) fn betaalbestand_gemaakt(answer: &Value) -> Result<(u64, u64), String> {

@@ -1138,13 +1138,31 @@ mod tests {
         assert!(!is_error, "{text}");
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(value["status"], "uitgevoerd", "{text}");
-        assert_eq!(value["akkoord_in_de_chat"], "Goedgekeurd in de app via Claude (uitvoeren)");
+        assert_eq!(
+            value["akkoord_in_de_chat"],
+            "Goedgekeurd in de app via Claude (uitvoeren)"
+        );
         assert_eq!(seen.lock().unwrap().len(), 2, "uitvoeren sent it once");
-        let (is_error, text) = call(21, "uitvoeren", serde_json::json!({"actie": "bankregels", "gegevens": {}})).await;
+        let (is_error, text) = call(
+            21,
+            "uitvoeren",
+            serde_json::json!({"actie": "bankregels", "gegevens": {}}),
+        )
+        .await;
         assert!(is_error && text.contains("leest alleen"), "{text}");
-        let (is_error, text) = call(22, "uitvoeren", serde_json::json!({"actie": "akkoord_geven", "gegevens": {}})).await;
+        let (is_error, text) = call(
+            22,
+            "uitvoeren",
+            serde_json::json!({"actie": "akkoord_geven", "gegevens": {}}),
+        )
+        .await;
         assert!(is_error && text.contains("niet via uitvoeren"), "{text}");
-        let (is_error, text) = call(23, "uitvoeren", serde_json::json!({"actie": "bestaat_niet", "gegevens": {}})).await;
+        let (is_error, text) = call(
+            23,
+            "uitvoeren",
+            serde_json::json!({"actie": "bestaat_niet", "gegevens": {}}),
+        )
+        .await;
         assert!(is_error && text.contains("geen tool"), "{text}");
         assert_eq!(seen.lock().unwrap().len(), 2);
 

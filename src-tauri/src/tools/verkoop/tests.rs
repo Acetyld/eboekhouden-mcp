@@ -1206,6 +1206,9 @@ fn answer(
     match (method, path) {
         ("GET", "offerte/7") => json(offerte()),
         ("GET", "offerteregel/getbyofferteid/7") => json(offerteregels()),
+        ("GET", "factuuritem/griditems") => json(json!([
+            {"id": 9001, "omschrijving": "Ontwerp", "aantal": 1, "prijsExcl": 100.0, "btw": "HOOG_VERK_21", "grootboekId": 80}
+        ])),
         ("GET", "relatie/3") => json(relatie()),
         ("GET", "relatie/4") => json(json!({"id": 4, "bedrijf": "Bakkerij Oost"})),
         ("GET", "relatie/5") => json(
@@ -1474,6 +1477,19 @@ impl Harness {
 
     /// Calls a tool: whether it answered with an error, and its text.
     async fn call(&self, tool: &str, arguments: Value) -> (bool, String) {
+        let kaart = crate::tools::akkoord::tests::meekijken(&self.state, tool, &arguments, || {
+            self.seen.lock().unwrap().len()
+        })
+        .await;
+        let (is_error, text) = self.call_only(tool, arguments).await;
+        // What the tool puts in front of the user, `akkoord` can show; what it refuses, there is no card for.
+        if let Some(kaart) = kaart {
+            assert_eq!(kaart["ok"], !is_error, "{tool}: {kaart} against {text}");
+        }
+        (is_error, text)
+    }
+
+    async fn call_only(&self, tool: &str, arguments: Value) -> (bool, String) {
         let body = self
             .post(json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": tool, "arguments": arguments}}))
             .await

@@ -307,7 +307,7 @@ fn beginbalans_gewijzigd(
     })
 }
 
-impl EbMcp {
+impl Lezer {
     /// What the open posten on the beginbalans add up to (debiteuren 2, crediteuren 1, as the page asks).
     async fn open_posten_saldi(&self, run: &Run) -> Result<OpenPosten, String> {
         let saldo = |value: Value| {
@@ -390,43 +390,50 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Beginbalans gewijzigd",
-            move |this, run, args| async move {
-                let now = this
-                    .fetch(&run, "beginbalans/beginbalans", Vec::new())
-                    .await?;
-                let open = this.open_posten_saldi(&run).await?;
-                // The pick lists are read only when a rekening is not on the beginbalans yet.
-                let on_it = |code: &str| {
-                    now.get("regels")
-                        .and_then(Value::as_array)
-                        .is_some_and(|regels| {
-                            regels.iter().any(|r| {
-                                r.get("code").and_then(Value::as_str).map(str::trim)
-                                    == Some(code.trim())
-                            })
-                        })
-                };
-                let mut nieuw: Vec<(Keuze, &'static str)> = Vec::new();
-                if args
-                    .regels
-                    .as_deref()
-                    .unwrap_or_default()
-                    .iter()
-                    .any(|r| !on_it(&r.rekening))
-                {
-                    for soort in NIEUWE_SOORTEN {
-                        for keuze in this.rekeningen_van(&run, soort).await? {
-                            nieuw.push((keuze, soort));
-                        }
-                    }
-                }
-                let built = beginbalans_gewijzigd(&args, &now, &nieuw, open)?;
-                this.approve(&run, TOOL, &built, true).await?;
-                this.change_done(&run, "PUT", "beginbalans/beginbalans", Some(&built.body))
-                    .await
-            },
+            Self::plan_beginbalans_wijzigen,
         )
         .await
+    }
+
+    /// What `beginbalans_wijzigen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_beginbalans_wijzigen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: BeginbalansWijzigenArgs,
+    ) -> Result<Plan, Halt> {
+        let now = this
+            .fetch(&run, "beginbalans/beginbalans", Vec::new())
+            .await?;
+        let open = this.open_posten_saldi(&run).await?;
+        // The pick lists are read only when a rekening is not on the beginbalans yet.
+        let on_it = |code: &str| {
+            now.get("regels")
+                .and_then(Value::as_array)
+                .is_some_and(|regels| {
+                    regels.iter().any(|r| {
+                        r.get("code").and_then(Value::as_str).map(str::trim) == Some(code.trim())
+                    })
+                })
+        };
+        let mut nieuw: Vec<(Keuze, &'static str)> = Vec::new();
+        if args
+            .regels
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .any(|r| !on_it(&r.rekening))
+        {
+            for soort in NIEUWE_SOORTEN {
+                for keuze in this.rekeningen_van(&run, soort).await? {
+                    nieuw.push((keuze, soort));
+                }
+            }
+        }
+        let built = beginbalans_gewijzigd(&args, &now, &nieuw, open)?;
+        Ok(Plan::new(built, true, move |this, run, built| async move {
+            this.change_done(&run, "PUT", "beginbalans/beginbalans", Some(&built.body))
+                .await
+        }))
     }
 }
 

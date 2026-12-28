@@ -794,7 +794,7 @@ pub(super) fn artikelgroep_gewijzigd(
 
 // ---------------------------------------------------------------- the tools
 
-impl EbMcp {
+impl Lezer {
     /// What a product is checked against before it is saved (`Keuzes`).
     async fn artikelen_keuzes(&self, run: &Run) -> Result<Keuzes, String> {
         // The form reads the setting with `getSetting(key)`, so `acc=false`; no setting at all means off.
@@ -939,15 +939,27 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Product toegevoegd; data.id is het id",
-            move |this, run, args| async move {
-                let keuzes = this.artikelen_keuzes(&run).await?;
-                let built = artikel_nieuw(&args, &keuzes)?;
-                this.approve(&run, TOOL, &built, false).await?;
+            Self::plan_artikel_toevoegen,
+        )
+        .await
+    }
+
+    /// What `artikel_toevoegen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_artikel_toevoegen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: ArtikelToevoegenArgs,
+    ) -> Result<Plan, Halt> {
+        let keuzes = this.artikelen_keuzes(&run).await?;
+        let built = artikel_nieuw(&args, &keuzes)?;
+        Ok(Plan::new(
+            built,
+            false,
+            move |this, run, built| async move {
                 this.change(&run, "POST", "artikel", Some(&built.body))
                     .await
             },
-        )
-        .await
+        ))
     }
 
     #[tool(
@@ -972,26 +984,31 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Product gewijzigd",
-            move |this, run, args| async move {
-                let now = this
-                    .fetch(&run, &format!("artikel/{}", args.id), Vec::new())
-                    .await?;
-                let kostenplaats = this.artikelen_kostenplaats(&run, args.id).await?;
-                let keuzes = this.artikelen_keuzes(&run).await?;
-                let wijziging = artikel_gewijzigd(&args, &now, kostenplaats, &keuzes)?;
-                this.approve(&run, TOOL, &wijziging.built, wijziging.danger)
-                    .await?;
-                this.change_query_done(
-                    &run,
-                    "PUT",
-                    "artikel",
-                    &wijziging.query,
-                    Some(&wijziging.built.body),
-                )
-                .await
-            },
+            Self::plan_artikel_wijzigen,
         )
         .await
+    }
+
+    /// What `artikel_wijzigen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_artikel_wijzigen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: ArtikelWijzigenArgs,
+    ) -> Result<Plan, Halt> {
+        let now = this
+            .fetch(&run, &format!("artikel/{}", args.id), Vec::new())
+            .await?;
+        let kostenplaats = this.artikelen_kostenplaats(&run, args.id).await?;
+        let keuzes = this.artikelen_keuzes(&run).await?;
+        let wijziging = artikel_gewijzigd(&args, &now, kostenplaats, &keuzes)?;
+        Ok(Plan::new(
+            wijziging.built,
+            wijziging.danger,
+            move |this, run, built| async move {
+                this.change_query_done(&run, "PUT", "artikel", &wijziging.query, Some(&built.body))
+                    .await
+            },
+        ))
     }
 
     #[tool(
@@ -1016,33 +1033,45 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Product verwijderd",
-            move |this, run, args| async move {
-                let now = this
-                    .fetch(&run, &format!("artikel/{}", args.id), Vec::new())
-                    .await?;
-                let code = text_of(&now, "code");
-                let built = Built {
-                    body: Value::Null,
-                    title: format!("Product {code} verwijderen"),
-                    lines: vec![
-                        line("Product", &code),
-                        line("Omschrijving", shown(&text_of(&now, "omschrijving"))),
-                        line(
-                            "Prijs excl. btw",
-                            write::euro(number_of(&now, "prijsExclusief").unwrap_or(0.0)),
-                        ),
-                        line(
-                            "Gevolg",
-                            "het product verdwijnt uit Producten en diensten, met eventueel ingevoerde voorraad; dit is niet terug te draaien",
-                        ),
-                    ],
-                };
-                this.approve(&run, TOOL, &built, true).await?;
+            Self::plan_artikel_verwijderen,
+        )
+        .await
+    }
+
+    /// What `artikel_verwijderen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_artikel_verwijderen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: IdArgs,
+    ) -> Result<Plan, Halt> {
+        let now = this
+            .fetch(&run, &format!("artikel/{}", args.id), Vec::new())
+            .await?;
+        let code = text_of(&now, "code");
+        let built = Built {
+            body: Value::Null,
+            title: format!("Product {code} verwijderen"),
+            lines: vec![
+                line("Product", &code),
+                line("Omschrijving", shown(&text_of(&now, "omschrijving"))),
+                line(
+                    "Prijs excl. btw",
+                    write::euro(number_of(&now, "prijsExclusief").unwrap_or(0.0)),
+                ),
+                line(
+                    "Gevolg",
+                    "het product verdwijnt uit Producten en diensten, met eventueel ingevoerde voorraad; dit is niet terug te draaien",
+                ),
+            ],
+        };
+        Ok(Plan::new(
+            built,
+            true,
+            move |this, run, _built| async move {
                 this.change_done(&run, "DELETE", &format!("artikel/{}", args.id), None)
                     .await
             },
-        )
-        .await
+        ))
     }
 
     #[tool(
@@ -1067,14 +1096,26 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Eenheid toegevoegd; data.id is het id",
-            move |this, run, args| async move {
-                let built = eenheid_nieuw(&args)?;
-                this.approve(&run, TOOL, &built, false).await?;
+            Self::plan_eenheid_toevoegen,
+        )
+        .await
+    }
+
+    /// What `eenheid_toevoegen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_eenheid_toevoegen(
+        _this: Lezer,
+        _run: Arc<Run>,
+        args: EenheidToevoegenArgs,
+    ) -> Result<Plan, Halt> {
+        let built = eenheid_nieuw(&args)?;
+        Ok(Plan::new(
+            built,
+            false,
+            move |this, run, built| async move {
                 this.change(&run, "POST", "eenheid", Some(&built.body))
                     .await
             },
-        )
-        .await
+        ))
     }
 
     #[tool(
@@ -1099,17 +1140,29 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Eenheid gewijzigd",
-            move |this, run, args| async move {
-                let now = this
-                    .fetch(&run, &format!("eenheid/{}", args.id), Vec::new())
-                    .await?;
-                let built = eenheid_gewijzigd(&args, &now)?;
-                this.approve(&run, TOOL, &built, false).await?;
+            Self::plan_eenheid_wijzigen,
+        )
+        .await
+    }
+
+    /// What `eenheid_wijzigen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_eenheid_wijzigen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: EenheidWijzigenArgs,
+    ) -> Result<Plan, Halt> {
+        let now = this
+            .fetch(&run, &format!("eenheid/{}", args.id), Vec::new())
+            .await?;
+        let built = eenheid_gewijzigd(&args, &now)?;
+        Ok(Plan::new(
+            built,
+            false,
+            move |this, run, built| async move {
                 this.change_done(&run, "PUT", "eenheid", Some(&built.body))
                     .await
             },
-        )
-        .await
+        ))
     }
 
     #[tool(
@@ -1134,31 +1187,43 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Eenheid verwijderd",
-            move |this, run, args| async move {
-                let now = this
-                    .fetch(&run, &format!("eenheid/{}", args.id), Vec::new())
-                    .await?;
-                let enkelvoud = text_of(&now, "enkelvoud");
-                let built = Built {
-                    body: Value::Null,
-                    title: format!("Eenheid {enkelvoud} verwijderen"),
-                    lines: vec![
-                        line(
-                            "Eenheid",
-                            format!("{enkelvoud} / {}", text_of(&now, "meervoud")),
-                        ),
-                        line(
-                            "Gevolg",
-                            "de eenheid verdwijnt uit de lijst; dit is niet terug te draaien",
-                        ),
-                    ],
-                };
-                this.approve(&run, TOOL, &built, true).await?;
+            Self::plan_eenheid_verwijderen,
+        )
+        .await
+    }
+
+    /// What `eenheid_verwijderen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_eenheid_verwijderen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: IdArgs,
+    ) -> Result<Plan, Halt> {
+        let now = this
+            .fetch(&run, &format!("eenheid/{}", args.id), Vec::new())
+            .await?;
+        let enkelvoud = text_of(&now, "enkelvoud");
+        let built = Built {
+            body: Value::Null,
+            title: format!("Eenheid {enkelvoud} verwijderen"),
+            lines: vec![
+                line(
+                    "Eenheid",
+                    format!("{enkelvoud} / {}", text_of(&now, "meervoud")),
+                ),
+                line(
+                    "Gevolg",
+                    "de eenheid verdwijnt uit de lijst; dit is niet terug te draaien",
+                ),
+            ],
+        };
+        Ok(Plan::new(
+            built,
+            true,
+            move |this, run, _built| async move {
                 this.change_done(&run, "DELETE", &format!("eenheid/{}", args.id), None)
                     .await
             },
-        )
-        .await
+        ))
     }
 
     #[tool(
@@ -1183,14 +1248,26 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Groep toegevoegd; data.id is het id",
-            move |this, run, args| async move {
-                let built = artikelgroep_nieuw(&args)?;
-                this.approve(&run, TOOL, &built, false).await?;
+            Self::plan_artikelgroep_toevoegen,
+        )
+        .await
+    }
+
+    /// What `artikelgroep_toevoegen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_artikelgroep_toevoegen(
+        _this: Lezer,
+        _run: Arc<Run>,
+        args: ArtikelgroepToevoegenArgs,
+    ) -> Result<Plan, Halt> {
+        let built = artikelgroep_nieuw(&args)?;
+        Ok(Plan::new(
+            built,
+            false,
+            move |this, run, built| async move {
                 this.change(&run, "POST", "artikelgroep", Some(&built.body))
                     .await
             },
-        )
-        .await
+        ))
     }
 
     #[tool(
@@ -1215,17 +1292,29 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Groep gewijzigd",
-            move |this, run, args| async move {
-                let now = this
-                    .fetch(&run, &format!("artikelgroep/{}", args.id), Vec::new())
-                    .await?;
-                let built = artikelgroep_gewijzigd(&args, &now)?;
-                this.approve(&run, TOOL, &built, false).await?;
+            Self::plan_artikelgroep_wijzigen,
+        )
+        .await
+    }
+
+    /// What `artikelgroep_wijzigen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_artikelgroep_wijzigen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: ArtikelgroepWijzigenArgs,
+    ) -> Result<Plan, Halt> {
+        let now = this
+            .fetch(&run, &format!("artikelgroep/{}", args.id), Vec::new())
+            .await?;
+        let built = artikelgroep_gewijzigd(&args, &now)?;
+        Ok(Plan::new(
+            built,
+            false,
+            move |this, run, built| async move {
                 this.change_done(&run, "PUT", "artikelgroep", Some(&built.body))
                     .await
             },
-        )
-        .await
+        ))
     }
 
     #[tool(
@@ -1250,31 +1339,43 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Groep verwijderd",
-            move |this, run, args| async move {
-                let now = this
-                    .fetch(&run, &format!("artikelgroep/{}", args.id), Vec::new())
-                    .await?;
-                let code = text_of(&now, "code");
-                let built = Built {
-                    body: Value::Null,
-                    title: format!("Groep {code} verwijderen"),
-                    lines: vec![
-                        line(
-                            "Groep",
-                            format!("{code} - {}", text_of(&now, "omschrijving")),
-                        ),
-                        line(
-                            "Gevolg",
-                            "de groep verdwijnt uit de lijst; dit is niet terug te draaien",
-                        ),
-                    ],
-                };
-                this.approve(&run, TOOL, &built, true).await?;
+            Self::plan_artikelgroep_verwijderen,
+        )
+        .await
+    }
+
+    /// What `artikelgroep_verwijderen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_artikelgroep_verwijderen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: IdArgs,
+    ) -> Result<Plan, Halt> {
+        let now = this
+            .fetch(&run, &format!("artikelgroep/{}", args.id), Vec::new())
+            .await?;
+        let code = text_of(&now, "code");
+        let built = Built {
+            body: Value::Null,
+            title: format!("Groep {code} verwijderen"),
+            lines: vec![
+                line(
+                    "Groep",
+                    format!("{code} - {}", text_of(&now, "omschrijving")),
+                ),
+                line(
+                    "Gevolg",
+                    "de groep verdwijnt uit de lijst; dit is niet terug te draaien",
+                ),
+            ],
+        };
+        Ok(Plan::new(
+            built,
+            true,
+            move |this, run, _built| async move {
                 this.change_done(&run, "DELETE", &format!("artikelgroep/{}", args.id), None)
                     .await
             },
-        )
-        .await
+        ))
     }
 }
 

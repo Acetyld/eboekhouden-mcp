@@ -62,7 +62,9 @@ impl EbMcp {
     pub(super) fn inrichting_router() -> ToolRouter<Self> {
         Self::importregels_router() + Self::vaste_activa_router() + Self::beginbalans_router()
     }
+}
 
+impl Lezer {
     /// A pick list of grootboekrekeningen, as the screens load it (`grootboekrekening/search?...`,
     /// `grootboekrekening/selectlist/..`): the active ones only.
     async fn keuzelijst(
@@ -242,14 +244,14 @@ fn onleesbaar(wat: &str, veld: &str) -> String {
 }
 
 /// A whole number as JSON can carry it: a number or a numeric text.
-fn read_u64(value: &Value) -> Option<u64> {
+pub(super) fn read_u64(value: &Value) -> Option<u64> {
     value
         .as_u64()
         .or_else(|| value.as_str().and_then(|s| s.trim().parse().ok()))
 }
 
 /// An amount as JSON can carry it: a number or a numeric text.
-fn read_f64(value: &Value) -> Option<f64> {
+pub(super) fn read_f64(value: &Value) -> Option<f64> {
     value
         .as_f64()
         .or_else(|| value.as_str().and_then(|s| s.trim().parse().ok()))
@@ -257,7 +259,7 @@ fn read_f64(value: &Value) -> Option<f64> {
 }
 
 /// A yes or no as JSON can carry it: true/false, 0/1, or those as text.
-fn read_bool(value: &Value) -> Option<bool> {
+pub(super) fn read_bool(value: &Value) -> Option<bool> {
     match value {
         Value::Bool(b) => Some(*b),
         Value::Number(n) => match n.as_u64() {
@@ -275,7 +277,10 @@ fn read_bool(value: &Value) -> Option<bool> {
 }
 
 /// An optional field: absent or null is nothing, anything else must be readable.
-fn optional<T>(value: Option<&Value>, read: impl Fn(&Value) -> Option<T>) -> Result<Option<T>, ()> {
+pub(super) fn optional<T>(
+    value: Option<&Value>,
+    read: impl Fn(&Value) -> Option<T>,
+) -> Result<Option<T>, ()> {
     match value {
         None | Some(Value::Null) => Ok(None),
         Some(v) => read(v).map(Some).ok_or(()),

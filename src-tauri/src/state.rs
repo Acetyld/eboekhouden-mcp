@@ -108,6 +108,10 @@ pub struct AppState {
     /// user unlocks it with Face ID for a few hours); off by default, see `cannot_approve`. EB MCP still cannot
     /// check the yes itself: the AI client passes it on.
     chat_approval_danger: AtomicBool,
+    /// The approval service `akkoord` may prepare and carry out changes here (`AKKOORD_SLEUTEL`). Set once.
+    akkoord: OnceLock<Arc<crate::tools::Akkoord>>,
+    /// `AKKOORD_ALLEEN`: a change that asks approval goes through `akkoord` only.
+    akkoord_alleen: AtomicBool,
     /// When EB MCP last signed an account in again by itself after its session expired (`revive`).
     revived: Mutex<HashMap<Uuid, Instant>>,
 }
@@ -145,6 +149,8 @@ impl AppState {
             chat_approval: AtomicBool::new(false),
             headless: AtomicBool::new(false),
             chat_approval_danger: AtomicBool::new(false),
+            akkoord: OnceLock::new(),
+            akkoord_alleen: AtomicBool::new(false),
             revived: Mutex::default(),
         }
     }
@@ -169,6 +175,26 @@ impl AppState {
         self.chat_approval_danger.store(on, Ordering::Relaxed);
     }
 
+    /// The approval service `akkoord`, when this server has its key.
+    pub fn akkoord(&self) -> Option<&Arc<crate::tools::Akkoord>> {
+        self.akkoord.get()
+    }
+
+    /// Lets `akkoord` in; set once at the start, before the server takes calls.
+    pub fn set_akkoord(&self, akkoord: crate::tools::Akkoord) {
+        let _ = self.akkoord.set(Arc::new(akkoord));
+    }
+
+    /// Whether every other way to approve a change is closed (`AKKOORD_ALLEEN`).
+    pub fn akkoord_alleen(&self) -> bool {
+        self.akkoord_alleen.load(Ordering::Relaxed)
+    }
+
+    /// Closes every other way to approve a change; set once at the start.
+    pub fn set_akkoord_alleen(&self, on: bool) {
+        self.akkoord_alleen.store(on, Ordering::Relaxed);
+    }
+
     /// Whether EB MCP runs without a window (`eb-mcp-server`).
     pub fn headless(&self) -> bool {
         self.headless.load(Ordering::Relaxed)
@@ -183,7 +209,13 @@ impl AppState {
     /// the chat approves adding and changing only (`danger`: deleting, sending, far-reaching), and only when
     /// Akkoord in de chat is on. A yes in the chat is words the AI client passes on, which a server cannot
     /// check; that is too little for a change that cannot be taken back.
+    ///
+    /// With `AKKOORD_ALLEEN` nobody approves here at all: the user does on the card of `akkoord`. What an account
+    /// allows without approval never comes here.
     pub fn cannot_approve(&self, danger: bool) -> Option<&'static str> {
+        if self.akkoord_alleen() {
+            return Some(crate::tools::ALLEEN_AKKOORD);
+        }
         if !self.headless() {
             return None;
         }
@@ -355,7 +387,7 @@ impl AppState {
         account_id: Uuid,
         path: &str,
     ) -> Result<SessionCookies, Box<(ApiCall, String)>> {
-        let session = self.sessions.read().unwrap().get(&account_id).cloned();
+        let session = self.sessie(account_id);
         let label = session
             .as_ref()
             .map(|s| s.label.clone())
@@ -467,12 +499,9 @@ impl AppState {
     ) -> (ApiCall, Option<crate::ebapi::ClassicPage>) {
         let path = format!("bh/{page}");
         let key = self
-            .sessions
-            .read()
-            .unwrap()
-            .get(&account_id)
+            .sessie(account_id)
             .filter(|s| !s.expired)
-            .map(|s| s.key.clone());
+            .map(|s| s.key);
         match self.session_cookies(account_id, &path) {
             Err(refused) => {
                 let (call, label) = *refused;
@@ -532,7 +561,7 @@ impl AppState {
         parent: Option<u64>,
         client: &str,
     ) -> ApiCall {
-        let session = self.sessions.read().unwrap().get(&account_id).cloned();
+        let session = self.sessie(account_id);
         let label = session
             .as_ref()
             .map(|s| s.label.clone())
@@ -600,6 +629,40 @@ impl AppState {
         call
     }
 
+    /// The session a call of this account goes in. A call of `akkoord` stays in the session it began in: one that
+    /// was signed in meanwhile may be in other books than the ones on the card.
+    fn sessie(&self, account_id: Uuid) -> Option<Session> {
+        let session = self.sessions.read().unwrap().get(&account_id).cloned()?;
+        match crate::stand::nu() {
+            Some(stand) if !stand.zelfde_sessie(&session.key) => None,
+            _ => Some(session),
+        }
+    }
+
+    /// Ties a call of `akkoord` to the session of this account as it is now, before its account is read; without a
+    /// session, to none. `false` while a sign-in runs: which books it ends in is not known yet.
+    pub fn zet_vast(&self, account_id: Uuid, stand: &crate::stand::Stand) -> bool {
+        if self.signins.state_of(account_id).0 {
+            return false;
+        }
+        let key = self
+            .sessions
+            .read()
+            .unwrap()
+            .get(&account_id)
+            .map(|s| s.key.clone())
+            .unwrap_or_default();
+        stand.zelfde_sessie(&key)
+    }
+
+    /// Signs in once more when the session expired, before `akkoord_uitvoeren` prepares its change. From there on
+    /// nothing signs in (`revive`), so what is prepared and what goes out are in the same session.
+    pub async fn wek(&self, account_id: Uuid) {
+        if self.is_expired(account_id) {
+            self.revive(account_id).await;
+        }
+    }
+
     fn is_expired(&self, account_id: Uuid) -> bool {
         self.sessions
             .read()
@@ -617,6 +680,10 @@ impl AppState {
     /// comes meanwhile waits for that same one), and one try per `REVIVE_EVERY`.
     async fn revive(&self, account_id: Uuid) -> bool {
         if !self.is_expired(account_id) || self.is_updating() {
+            return false;
+        }
+        // A preview only reads, and a change goes out in the session it was prepared in.
+        if crate::stand::nu().is_some() {
             return false;
         }
         // Listening starts first, so the end of a sign-in that is about to finish is heard.
@@ -655,7 +722,7 @@ impl AppState {
         parent: Option<u64>,
         client: &str,
     ) -> ApiCall {
-        let session = self.sessions.read().unwrap().get(&account_id).cloned();
+        let session = self.sessie(account_id);
         let label = session
             .as_ref()
             .map(|s| s.label.clone())
@@ -707,7 +774,7 @@ impl AppState {
         parent: Option<u64>,
         client: &str,
     ) -> Result<serde_json::Value, String> {
-        let session = self.sessions.read().unwrap().get(&account_id).cloned();
+        let session = self.sessie(account_id);
         let label = session
             .as_ref()
             .map(|s| s.label.clone())

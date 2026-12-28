@@ -141,7 +141,9 @@ impl EbMcp {
         let result = self.fetch(&run, path, query).await.map(named_rows);
         Ok(self.end(run, path, result))
     }
+}
 
+impl Lezer {
     /// One record (`GET {path}`); an answer that is no record (e-Boekhouden gives null for an unknown id) is
     /// refused with `what` in it.
     async fn uren_record(&self, run: &Run, path: &str, what: &str) -> Result<Value, String> {
@@ -744,45 +746,57 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Urenregel toegevoegd; data.id is het id",
-            move |this, run, mut args| async move {
-                // Bad input is refused before anything is read.
-                uur_nieuw(&args, &Namen::default())?;
-                let namen = this
-                    .uren_namen(
-                        &run,
-                        &[args.project_id],
-                        &[args.activiteit_id],
-                        (Some(args.project_id), Some(args.activiteit_id)),
-                        true,
-                    )
-                    .await?;
-                // e-Boekhouden refuses an hour line without a user ("Je hebt geen gebruiker geselecteerd",
-                // seen live, 0.5.1). Its form fills in who is signed in; EB MCP cannot see who that is, so
-                // it takes the one user an administration with a single user has, and asks otherwise.
-                if args.medewerker_id.is_none() {
-                    let mut ids = namen.medewerkers.keys();
-                    match (ids.next(), ids.next()) {
-                        (Some(only), None) => args.medewerker_id = Some(*only),
-                        _ => {
-                            return Err(Halt::Error(
-                                "Geef medewerker_id mee: deze administratie heeft meer dan één gebruiker, en een urenregel hoort bij één van hen (uren_medewerkers geeft ze)".into(),
-                            ));
-                        }
-                    }
-                }
-                if let Some(id) = args.medewerker_id
-                    && !namen.medewerkers.contains_key(&id)
-                {
-                    return Err(Halt::Error(format!(
-                        "Geen medewerker met id {id} in deze administratie; uren_medewerkers geeft ze"
-                    )));
-                }
-                let built = uur_nieuw(&args, &namen)?;
-                this.approve(&run, TOOL, &built, false).await?;
-                this.change(&run, "POST", "uur", Some(&built.body)).await
-            },
+            Self::plan_uur_toevoegen,
         )
         .await
+    }
+
+    /// What `uur_toevoegen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_uur_toevoegen(
+        this: Lezer,
+        run: Arc<Run>,
+        mut args: UurToevoegenArgs,
+    ) -> Result<Plan, Halt> {
+        // Bad input is refused before anything is read.
+        uur_nieuw(&args, &Namen::default())?;
+        let namen = this
+            .uren_namen(
+                &run,
+                &[args.project_id],
+                &[args.activiteit_id],
+                (Some(args.project_id), Some(args.activiteit_id)),
+                true,
+            )
+            .await?;
+        // e-Boekhouden refuses an hour line without a user ("Je hebt geen gebruiker geselecteerd",
+        // seen live, 0.5.1). Its form fills in who is signed in; EB MCP cannot see who that is, so
+        // it takes the one user an administration with a single user has, and asks otherwise.
+        if args.medewerker_id.is_none() {
+            let mut ids = namen.medewerkers.keys();
+            match (ids.next(), ids.next()) {
+                (Some(only), None) => args.medewerker_id = Some(*only),
+                _ => {
+                    return Err(Halt::Error(
+                                "Geef medewerker_id mee: deze administratie heeft meer dan één gebruiker, en een urenregel hoort bij één van hen (uren_medewerkers geeft ze)".into(),
+                            ));
+                }
+            }
+        }
+        if let Some(id) = args.medewerker_id
+            && !namen.medewerkers.contains_key(&id)
+        {
+            return Err(Halt::Error(format!(
+                "Geen medewerker met id {id} in deze administratie; uren_medewerkers geeft ze"
+            )));
+        }
+        let built = uur_nieuw(&args, &namen)?;
+        Ok(Plan::new(
+            built,
+            false,
+            move |this, run, built| async move {
+                this.change(&run, "POST", "uur", Some(&built.body)).await
+            },
+        ))
     }
 
     #[tool(
@@ -807,46 +821,62 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Urenregel gewijzigd",
-            move |this, run, args| async move {
-                let now = this
-                    .uren_record(&run, &format!("uur/{}", args.id), &format!("Urenregel {}", args.id))
-                    .await?;
-                let ids = |key: &str, new: Option<u64>| -> Vec<u64> {
-                    now.get(key)
-                        .and_then(Value::as_u64)
-                        .filter(|id| *id != 0)
-                        .into_iter()
-                        .chain(new)
-                        .collect()
-                };
-                let new_project = args
-                    .project_id
-                    .filter(|p| Some(*p) != now.get("projectId").and_then(Value::as_u64));
-                let new_activiteit = args
-                    .activiteit_id
-                    .filter(|a| Some(*a) != now.get("activiteitId").and_then(Value::as_u64));
-                let namen = this
-                    .uren_namen(
-                        &run,
-                        &ids("projectId", args.project_id),
-                        &ids("activiteitId", args.activiteit_id),
-                        (new_project, new_activiteit),
-                        args.medewerker_id.is_some(),
-                    )
-                    .await?;
-                if let Some(id) = args.medewerker_id
-                    && !namen.medewerkers.contains_key(&id)
-                {
-                    return Err(Halt::Error(format!(
-                        "Geen medewerker met id {id} in deze administratie; uren_medewerkers geeft ze"
-                    )));
-                }
-                let built = uur_gewijzigd(&args, &now, &namen)?;
-                this.approve(&run, TOOL, &built, false).await?;
-                this.change(&run, "PUT", "uur", Some(&built.body)).await
-            },
+            Self::plan_uur_wijzigen,
         )
         .await
+    }
+
+    /// What `uur_wijzigen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_uur_wijzigen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: UurWijzigenArgs,
+    ) -> Result<Plan, Halt> {
+        let now = this
+            .uren_record(
+                &run,
+                &format!("uur/{}", args.id),
+                &format!("Urenregel {}", args.id),
+            )
+            .await?;
+        let ids = |key: &str, new: Option<u64>| -> Vec<u64> {
+            now.get(key)
+                .and_then(Value::as_u64)
+                .filter(|id| *id != 0)
+                .into_iter()
+                .chain(new)
+                .collect()
+        };
+        let new_project = args
+            .project_id
+            .filter(|p| Some(*p) != now.get("projectId").and_then(Value::as_u64));
+        let new_activiteit = args
+            .activiteit_id
+            .filter(|a| Some(*a) != now.get("activiteitId").and_then(Value::as_u64));
+        let namen = this
+            .uren_namen(
+                &run,
+                &ids("projectId", args.project_id),
+                &ids("activiteitId", args.activiteit_id),
+                (new_project, new_activiteit),
+                args.medewerker_id.is_some(),
+            )
+            .await?;
+        if let Some(id) = args.medewerker_id
+            && !namen.medewerkers.contains_key(&id)
+        {
+            return Err(Halt::Error(format!(
+                "Geen medewerker met id {id} in deze administratie; uren_medewerkers geeft ze"
+            )));
+        }
+        let built = uur_gewijzigd(&args, &now, &namen)?;
+        Ok(Plan::new(
+            built,
+            false,
+            move |this, run, built| async move {
+                this.change(&run, "PUT", "uur", Some(&built.body)).await
+            },
+        ))
     }
 
     #[tool(
@@ -871,38 +901,50 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Urenregel verwijderd",
-            move |this, run, args| async move {
-                let now = this
-                    .uren_record(
-                        &run,
-                        &format!("uur/{}", args.id),
-                        &format!("Urenregel {}", args.id),
-                    )
-                    .await?;
-                let id = |key: &str| -> Vec<u64> {
-                    now.get(key)
-                        .and_then(Value::as_u64)
-                        .filter(|id| *id != 0)
-                        .into_iter()
-                        .collect()
-                };
-                let namen = this
-                    .uren_namen(
-                        &run,
-                        &id("projectId"),
-                        &id("activiteitId"),
-                        (None, None),
-                        false,
-                    )
-                    .await
-                    .unwrap_or_default();
-                let built = uur_weg(args.id, &now, &namen);
-                this.approve(&run, TOOL, &built, true).await?;
+            Self::plan_uur_verwijderen,
+        )
+        .await
+    }
+
+    /// What `uur_verwijderen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_uur_verwijderen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: IdArgs,
+    ) -> Result<Plan, Halt> {
+        let now = this
+            .uren_record(
+                &run,
+                &format!("uur/{}", args.id),
+                &format!("Urenregel {}", args.id),
+            )
+            .await?;
+        let id = |key: &str| -> Vec<u64> {
+            now.get(key)
+                .and_then(Value::as_u64)
+                .filter(|id| *id != 0)
+                .into_iter()
+                .collect()
+        };
+        let namen = this
+            .uren_namen(
+                &run,
+                &id("projectId"),
+                &id("activiteitId"),
+                (None, None),
+                false,
+            )
+            .await
+            .unwrap_or_default();
+        let built = uur_weg(args.id, &now, &namen);
+        Ok(Plan::new(
+            built,
+            true,
+            move |this, run, _built| async move {
                 this.change_done(&run, "DELETE", &format!("uur/{}", args.id), None)
                     .await
             },
-        )
-        .await
+        ))
     }
 
     // ------------------------------------------------------------ projects
@@ -929,26 +971,38 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Project toegevoegd; data.project.id is het id",
-            move |this, run, args| async move {
-                let relatie = this
-                    .uren_record(
-                        &run,
-                        &format!("relatie/{}", args.relatie_id),
-                        &format!("Relatie {}", args.relatie_id),
-                    )
-                    .await?;
-                let gebruikers = this.uren_gebruikers(&run).await?;
-                let naam = relatie
-                    .get("bedrijf")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let built = project_nieuw(&args, &known(naam.to_owned()), &gebruikers)?;
-                this.approve(&run, TOOL, &built, false).await?;
+            Self::plan_project_toevoegen,
+        )
+        .await
+    }
+
+    /// What `project_toevoegen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_project_toevoegen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: ProjectToevoegenArgs,
+    ) -> Result<Plan, Halt> {
+        let relatie = this
+            .uren_record(
+                &run,
+                &format!("relatie/{}", args.relatie_id),
+                &format!("Relatie {}", args.relatie_id),
+            )
+            .await?;
+        let gebruikers = this.uren_gebruikers(&run).await?;
+        let naam = relatie
+            .get("bedrijf")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let built = project_nieuw(&args, &known(naam.to_owned()), &gebruikers)?;
+        Ok(Plan::new(
+            built,
+            false,
+            move |this, run, built| async move {
                 this.change(&run, "POST", "project", Some(&built.body))
                     .await
             },
-        )
-        .await
+        ))
     }
 
     #[tool(
@@ -973,43 +1027,55 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Project gewijzigd",
-            move |this, run, args| async move {
-                let now = this
-                    .uren_record(
-                        &run,
-                        &format!("project/{}", args.id),
-                        &format!("Project {}", args.id),
-                    )
-                    .await?;
-                let mut relaties = HashMap::new();
-                let relatie_nu = now
-                    .get("project")
-                    .and_then(|p| p.get("relatieId"))
-                    .and_then(Value::as_u64)
-                    .filter(|r| *r != 0);
-                for id in relatie_nu.into_iter().chain(args.relatie_id) {
-                    if relaties.contains_key(&id) {
-                        continue;
-                    }
-                    let relatie = this
-                        .uren_record(&run, &format!("relatie/{id}"), &format!("Relatie {id}"))
-                        .await?;
-                    relaties.insert(
-                        id,
-                        relatie
-                            .get("bedrijf")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_owned(),
-                    );
-                }
-                let gebruikers = this.uren_gebruikers(&run).await?;
-                let built = project_gewijzigd(&args, &now, &relaties, &gebruikers)?;
-                this.approve(&run, TOOL, &built, false).await?;
-                this.change(&run, "PUT", "project", Some(&built.body)).await
-            },
+            Self::plan_project_wijzigen,
         )
         .await
+    }
+
+    /// What `project_wijzigen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_project_wijzigen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: ProjectWijzigenArgs,
+    ) -> Result<Plan, Halt> {
+        let now = this
+            .uren_record(
+                &run,
+                &format!("project/{}", args.id),
+                &format!("Project {}", args.id),
+            )
+            .await?;
+        let mut relaties = HashMap::new();
+        let relatie_nu = now
+            .get("project")
+            .and_then(|p| p.get("relatieId"))
+            .and_then(Value::as_u64)
+            .filter(|r| *r != 0);
+        for id in relatie_nu.into_iter().chain(args.relatie_id) {
+            if relaties.contains_key(&id) {
+                continue;
+            }
+            let relatie = this
+                .uren_record(&run, &format!("relatie/{id}"), &format!("Relatie {id}"))
+                .await?;
+            relaties.insert(
+                id,
+                relatie
+                    .get("bedrijf")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+            );
+        }
+        let gebruikers = this.uren_gebruikers(&run).await?;
+        let built = project_gewijzigd(&args, &now, &relaties, &gebruikers)?;
+        Ok(Plan::new(
+            built,
+            false,
+            move |this, run, built| async move {
+                this.change(&run, "PUT", "project", Some(&built.body)).await
+            },
+        ))
     }
 
     #[tool(
@@ -1034,44 +1100,56 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Project verwijderd",
-            move |this, run, args| async move {
-                let project = this.uren_project(&run, args.id).await?;
-                let text = |key: &str| {
-                    project
-                        .get(key)
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned()
-                };
-                let naam = text("naam");
-                let relatie = match project.get("relatieId").and_then(Value::as_u64) {
-                    Some(id) if id != 0 => this
-                        .uren_record(&run, &format!("relatie/{id}"), &format!("Relatie {id}"))
-                        .await
-                        .ok()
-                        .and_then(|r| r.get("bedrijf").and_then(Value::as_str).map(str::to_owned))
-                        .unwrap_or_else(|| format!("relatie {id}")),
-                    _ => "onbekend".to_owned(),
-                };
-                let built = Built {
-                    body: Value::Null,
-                    title: format!("Project verwijderen: {naam}"),
-                    lines: vec![
-                        line("Project", &naam),
-                        line("Relatie", relatie),
-                        line("Omschrijving", known(text("omschrijving"))),
-                        line(
-                            "Gevolg",
-                            "het project verdwijnt uit de urenregistratie; dit is niet terug te draaien",
-                        ),
-                    ],
-                };
-                this.approve(&run, TOOL, &built, true).await?;
+            Self::plan_project_verwijderen,
+        )
+        .await
+    }
+
+    /// What `project_verwijderen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_project_verwijderen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: IdArgs,
+    ) -> Result<Plan, Halt> {
+        let project = this.uren_project(&run, args.id).await?;
+        let text = |key: &str| {
+            project
+                .get(key)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let naam = text("naam");
+        let relatie = match project.get("relatieId").and_then(Value::as_u64) {
+            Some(id) if id != 0 => this
+                .uren_record(&run, &format!("relatie/{id}"), &format!("Relatie {id}"))
+                .await
+                .ok()
+                .and_then(|r| r.get("bedrijf").and_then(Value::as_str).map(str::to_owned))
+                .unwrap_or_else(|| format!("relatie {id}")),
+            _ => "onbekend".to_owned(),
+        };
+        let built = Built {
+            body: Value::Null,
+            title: format!("Project verwijderen: {naam}"),
+            lines: vec![
+                line("Project", &naam),
+                line("Relatie", relatie),
+                line("Omschrijving", known(text("omschrijving"))),
+                line(
+                    "Gevolg",
+                    "het project verdwijnt uit de urenregistratie; dit is niet terug te draaien",
+                ),
+            ],
+        };
+        Ok(Plan::new(
+            built,
+            true,
+            move |this, run, _built| async move {
                 this.change_done(&run, "DELETE", &format!("project/{}", args.id), None)
                     .await
             },
-        )
-        .await
+        ))
     }
 
     // ------------------------------------------------------------ activities
@@ -1098,15 +1176,27 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Activiteit toegevoegd; data.id is het id",
-            move |this, run, args| async move {
-                let verkoop = this.uren_verkoop(&run).await?;
-                let built = activiteit_nieuw(&args, &verkoop)?;
-                this.approve(&run, TOOL, &built, false).await?;
+            Self::plan_activiteit_toevoegen,
+        )
+        .await
+    }
+
+    /// What `activiteit_toevoegen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_activiteit_toevoegen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: ActiviteitToevoegenArgs,
+    ) -> Result<Plan, Halt> {
+        let verkoop = this.uren_verkoop(&run).await?;
+        let built = activiteit_nieuw(&args, &verkoop)?;
+        Ok(Plan::new(
+            built,
+            false,
+            move |this, run, built| async move {
                 this.change(&run, "POST", "activiteit", Some(&built.body))
                     .await
             },
-        )
-        .await
+        ))
     }
 
     #[tool(
@@ -1131,25 +1221,35 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Activiteit gewijzigd",
-            move |this, run, args| async move {
-                let now = this
-                    .uren_record(
-                        &run,
-                        &format!("activiteit/{}", args.id),
-                        &format!("Activiteit {}", args.id),
-                    )
-                    .await?;
-                // The form reads the kostenplaats apart and sends it back with the change, but only when the
-                // administration works with kostenplaatsen (`this.showKostenplaatsen && (t.kostenplaatsId = ...)`).
-                let met_kostenplaatsen = setting_waarde(
-                    &this
-                        .uren_setting(&run, "administratie.use-kostenplaatsen")
-                        .await?,
-                    "kostenplaatsen gebruiken",
-                )?
-                .is_some_and(|v| v == "true");
-                let kostenplaats = if met_kostenplaatsen {
-                    let gevonden = this
+            Self::plan_activiteit_wijzigen,
+        )
+        .await
+    }
+
+    /// What `activiteit_wijzigen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_activiteit_wijzigen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: ActiviteitWijzigenArgs,
+    ) -> Result<Plan, Halt> {
+        let now = this
+            .uren_record(
+                &run,
+                &format!("activiteit/{}", args.id),
+                &format!("Activiteit {}", args.id),
+            )
+            .await?;
+        // The form reads the kostenplaats apart and sends it back with the change, but only when the
+        // administration works with kostenplaatsen (`this.showKostenplaatsen && (t.kostenplaatsId = ...)`).
+        let met_kostenplaatsen = setting_waarde(
+            &this
+                .uren_setting(&run, "administratie.use-kostenplaatsen")
+                .await?,
+            "kostenplaatsen gebruiken",
+        )?
+        .is_some_and(|v| v == "true");
+        let kostenplaats = if met_kostenplaatsen {
+            let gevonden = this
                         .fetch(
                             &run,
                             &format!("kostenplaats/GetByActiviteitId/{}", args.id),
@@ -1161,26 +1261,28 @@ impl EbMcp {
                                 "De kostenplaats van deze activiteit is niet te lezen, dus EB MCP kan hem niet bewaren; er is niets gewijzigd.".into(),
                             )
                         })?;
-                    if !gevonden.is_null() && !gevonden.is_object() {
-                        return Err(Halt::Error(
+            if !gevonden.is_null() && !gevonden.is_object() {
+                return Err(Halt::Error(
                             "e-Boekhouden gaf de kostenplaats van deze activiteit in een onbekende vorm terug; er is niets gewijzigd.".into(),
                         ));
-                    }
-                    gevonden
-                        .get("id")
-                        .and_then(Value::as_u64)
-                        .filter(|id| *id != 0)
-                } else {
-                    None
-                };
-                let verkoop = this.uren_verkoop(&run).await?;
-                let built = activiteit_gewijzigd(&args, &now, kostenplaats, &verkoop)?;
-                this.approve(&run, TOOL, &built, false).await?;
+            }
+            gevonden
+                .get("id")
+                .and_then(Value::as_u64)
+                .filter(|id| *id != 0)
+        } else {
+            None
+        };
+        let verkoop = this.uren_verkoop(&run).await?;
+        let built = activiteit_gewijzigd(&args, &now, kostenplaats, &verkoop)?;
+        Ok(Plan::new(
+            built,
+            false,
+            move |this, run, built| async move {
                 this.change(&run, "PUT", "activiteit", Some(&built.body))
                     .await
             },
-        )
-        .await
+        ))
     }
 
     #[tool(
@@ -1205,47 +1307,59 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Activiteit verwijderd",
-            move |this, run, args| async move {
-                let activiteit = this
-                    .uren_record(
-                        &run,
-                        &format!("activiteit/{}", args.id),
-                        &format!("Activiteit {}", args.id),
-                    )
-                    .await?;
-                let text = |key: &str| {
+            Self::plan_activiteit_verwijderen,
+        )
+        .await
+    }
+
+    /// What `activiteit_verwijderen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_activiteit_verwijderen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: IdArgs,
+    ) -> Result<Plan, Halt> {
+        let activiteit = this
+            .uren_record(
+                &run,
+                &format!("activiteit/{}", args.id),
+                &format!("Activiteit {}", args.id),
+            )
+            .await?;
+        let text = |key: &str| {
+            activiteit
+                .get(key)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let naam = text("naam");
+        let built = Built {
+            body: Value::Null,
+            title: format!("Activiteit verwijderen: {naam}"),
+            lines: vec![
+                line("Activiteit", &naam),
+                line("Omschrijving", known(text("omschrijving"))),
+                line(
+                    "Uurtarief",
                     activiteit
-                        .get(key)
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned()
-                };
-                let naam = text("naam");
-                let built = Built {
-                    body: Value::Null,
-                    title: format!("Activiteit verwijderen: {naam}"),
-                    lines: vec![
-                        line("Activiteit", &naam),
-                        line("Omschrijving", known(text("omschrijving"))),
-                        line(
-                            "Uurtarief",
-                            activiteit
-                                .get("uurtarief")
-                                .and_then(Value::as_f64)
-                                .map_or("onbekend".to_owned(), write::euro),
-                        ),
-                        line(
-                            "Gevolg",
-                            "de activiteit verdwijnt uit de urenregistratie; dit is niet terug te draaien",
-                        ),
-                    ],
-                };
-                this.approve(&run, TOOL, &built, true).await?;
+                        .get("uurtarief")
+                        .and_then(Value::as_f64)
+                        .map_or("onbekend".to_owned(), write::euro),
+                ),
+                line(
+                    "Gevolg",
+                    "de activiteit verdwijnt uit de urenregistratie; dit is niet terug te draaien",
+                ),
+            ],
+        };
+        Ok(Plan::new(
+            built,
+            true,
+            move |this, run, _built| async move {
                 this.change_done(&run, "DELETE", &format!("activiteit/{}", args.id), None)
                     .await
             },
-        )
-        .await
+        ))
     }
 
     // ------------------------------------------------------------ invoicing hours
@@ -1272,44 +1386,55 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Facturen gemaakt",
-            move |this, run, args| async move {
-                let filters = factureren_filters(
-                    args.van.as_deref(),
-                    args.tot.as_deref(),
-                    args.medewerker_id,
-                    args.project_id,
-                    args.activiteit_id,
-                    ZoekenIn::NogNietGefactureerd,
-                    args.ook_niet_facturabel.unwrap_or(false),
-                )?;
-                let (bestaat, instellingen) = this.uren_instellingen(&run).await?;
-                if !bestaat {
-                    return Err(Halt::Error(
-                        "Je hebt nog geen factuurinstellingen voor uren ingesteld. Stel ze eerst in met uren_factuurinstellingen_wijzigen.".into(),
-                    ));
-                }
-                let rows = this.uren_alle_rijen(&run, &filters).await?;
-                let rows = kies_rijen(rows, args.uur_ids.as_deref())?;
-                let projecten = this.uren_project_relaties(&run, &rows).await?;
-                let sjabloon = match instellingen.get("factuurSjabloonId").and_then(Value::as_u64) {
-                    Some(id) => this
-                        .fetch(&run, &format!("factuursjabloon/{id}"), Vec::new())
-                        .await
-                        .ok()
-                        .and_then(|s| s.get("naam").and_then(Value::as_str).map(str::to_owned))
-                        .unwrap_or_else(|| format!("sjabloon {id}")),
-                    None => String::new(),
-                };
-                let built = factureren::uren_factureren(&rows, &projecten, &instellingen, &sjabloon)?;
-                this.approve(&run, TOOL, &built, true).await?;
-                // The approval can wait for hours: the hours go out only as the user saw them.
-                let nu = this.uren_alle_rijen(&run, &filters).await?;
-                nog_zoals_goedgekeurd(&rows, &nu)?;
-                this.change(&run, "POST", "uur/factureren", Some(&built.body))
-                    .await
-            },
+            Self::plan_uren_factureren,
         )
         .await
+    }
+
+    /// What `uren_factureren` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_uren_factureren(
+        this: Lezer,
+        run: Arc<Run>,
+        args: UrenFacturerenArgs,
+    ) -> Result<Plan, Halt> {
+        let filters = factureren_filters(
+            args.van.as_deref(),
+            args.tot.as_deref(),
+            args.medewerker_id,
+            args.project_id,
+            args.activiteit_id,
+            ZoekenIn::NogNietGefactureerd,
+            args.ook_niet_facturabel.unwrap_or(false),
+        )?;
+        let (bestaat, instellingen) = this.uren_instellingen(&run).await?;
+        if !bestaat {
+            return Err(Halt::Error(
+                        "Je hebt nog geen factuurinstellingen voor uren ingesteld. Stel ze eerst in met uren_factuurinstellingen_wijzigen.".into(),
+                    ));
+        }
+        let rows = this.uren_alle_rijen(&run, &filters).await?;
+        let rows = kies_rijen(rows, args.uur_ids.as_deref())?;
+        let projecten = this.uren_project_relaties(&run, &rows).await?;
+        let sjabloon = match instellingen
+            .get("factuurSjabloonId")
+            .and_then(Value::as_u64)
+        {
+            Some(id) => this
+                .fetch(&run, &format!("factuursjabloon/{id}"), Vec::new())
+                .await
+                .ok()
+                .and_then(|s| s.get("naam").and_then(Value::as_str).map(str::to_owned))
+                .unwrap_or_else(|| format!("sjabloon {id}")),
+            None => String::new(),
+        };
+        let built = factureren::uren_factureren(&rows, &projecten, &instellingen, &sjabloon)?;
+        Ok(Plan::new(built, true, move |this, run, built| async move {
+            // The approval can wait for hours: the hours go out only as the user saw them.
+            let nu = this.uren_alle_rijen(&run, &filters).await?;
+            nog_zoals_goedgekeurd(&rows, &nu)?;
+            this.change(&run, "POST", "uur/factureren", Some(&built.body))
+                .await
+        }))
     }
 
     #[tool(
@@ -1334,116 +1459,124 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Uren op de factuur gezet",
-            move |this, run, args| async move {
-                let nummer = args.factuurnummer.trim().to_owned();
-                if nummer.is_empty() {
-                    return Err(Halt::Error("Geef het nummer van de factuur".into()));
-                }
-                let mut ids: Vec<u64> = Vec::new();
-                for id in &args.uur_ids {
-                    if !ids.contains(id) {
-                        ids.push(*id);
-                    }
-                }
-                if ids.is_empty() {
-                    return Err(Halt::Error("Geef minstens één urenregel in uur_ids".into()));
-                }
-                if ids.len() > MAX_ROWS as usize {
-                    return Err(Halt::Error(format!(
-                        "Hoogstens {MAX_ROWS} urenregels tegelijk"
-                    )));
-                }
-                let gevonden = this
-                    .fetch(
-                        &run,
-                        "factuur/searchexisting",
-                        vec![("searchQuery".into(), nummer.clone())],
-                    )
-                    .await?;
-                let factuur = factuur_bij_nummer(&gevonden, &nummer)?;
-                let mut uren = Vec::new();
-                for id in &ids {
-                    let uur = this
-                        .uren_record(&run, &format!("uur/{id}"), &format!("Urenregel {id}"))
-                        .await?;
-                    uren.push((*id, uur));
-                }
-                let collect = |key: &str| -> Vec<u64> {
-                    let mut all: Vec<u64> = uren
-                        .iter()
-                        .filter_map(|(_, u)| u.get(key).and_then(Value::as_u64))
-                        .filter(|id| *id != 0)
-                        .collect();
-                    all.sort_unstable();
-                    all.dedup();
-                    all
-                };
-                let namen = this
-                    .uren_namen(
-                        &run,
-                        &collect("projectId"),
-                        &collect("activiteitId"),
-                        (None, None),
-                        false,
-                    )
-                    .await
-                    .unwrap_or_default();
-                // The invoice's relatie, and the hours that are not invoiced yet over the days of these hours
-                // (facturabel or not), read as uren_factureren reads them.
-                let factuur_id = factuur
-                    .get("factuurId")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let factuur_relatie = this
-                    .uren_record(
-                        &run,
-                        &format!("factuur/{factuur_id}"),
-                        &format!("Factuur {nummer}"),
-                    )
-                    .await?
-                    .get("relatieId")
-                    .and_then(Value::as_u64)
-                    .filter(|r| *r != 0)
-                    .ok_or_else(|| Halt::Error(format!("Factuur {nummer} heeft geen relatie")))?;
-                let mut dagen = Vec::new();
-                for (id, uur) in &uren {
-                    let dag = uur.get("datum").and_then(datum_of).ok_or_else(|| {
-                        Halt::Error(format!(
-                            "e-Boekhouden gaf urenregel {id} zonder datum terug"
-                        ))
-                    })?;
-                    dagen.push(dag);
-                }
-                let (van, tot) = (
-                    dagen.iter().min().copied().unwrap_or_else(today),
-                    dagen.iter().max().copied().unwrap_or_else(today),
-                );
-                let filters = factureren_filters(
-                    Some(&dashed(van)),
-                    Some(&dashed(tot)),
-                    None,
-                    None,
-                    None,
-                    ZoekenIn::NogNietGefactureerd,
-                    true,
-                )?;
-                let lijst = this.uren_alle_rijen(&run, &filters).await?;
-                let records: Vec<Value> = uren.iter().map(|(_, u)| u.clone()).collect();
-                let projecten = this.uren_project_relaties(&run, &records).await?;
-                let built = factureren::uren_bij_factuur(
-                    &factuur,
-                    factuur_relatie,
-                    &uren,
-                    &lijst,
-                    &projecten,
-                    &namen,
-                )?;
-                this.approve(&run, TOOL, &built, true).await?;
-                this.change_done(&run, "POST", "uur/bestaand/factureren", Some(&built.body))
-                    .await
-            },
+            Self::plan_uren_bij_factuur,
         )
         .await
+    }
+
+    /// What `uren_bij_factuur` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_uren_bij_factuur(
+        this: Lezer,
+        run: Arc<Run>,
+        args: UrenBijFactuurArgs,
+    ) -> Result<Plan, Halt> {
+        let nummer = args.factuurnummer.trim().to_owned();
+        if nummer.is_empty() {
+            return Err(Halt::Error("Geef het nummer van de factuur".into()));
+        }
+        let mut ids: Vec<u64> = Vec::new();
+        for id in &args.uur_ids {
+            if !ids.contains(id) {
+                ids.push(*id);
+            }
+        }
+        if ids.is_empty() {
+            return Err(Halt::Error("Geef minstens één urenregel in uur_ids".into()));
+        }
+        if ids.len() > MAX_ROWS as usize {
+            return Err(Halt::Error(format!(
+                "Hoogstens {MAX_ROWS} urenregels tegelijk"
+            )));
+        }
+        let gevonden = this
+            .fetch(
+                &run,
+                "factuur/searchexisting",
+                vec![("searchQuery".into(), nummer.clone())],
+            )
+            .await?;
+        let factuur = factuur_bij_nummer(&gevonden, &nummer)?;
+        let mut uren = Vec::new();
+        for id in &ids {
+            let uur = this
+                .uren_record(&run, &format!("uur/{id}"), &format!("Urenregel {id}"))
+                .await?;
+            uren.push((*id, uur));
+        }
+        let collect = |key: &str| -> Vec<u64> {
+            let mut all: Vec<u64> = uren
+                .iter()
+                .filter_map(|(_, u)| u.get(key).and_then(Value::as_u64))
+                .filter(|id| *id != 0)
+                .collect();
+            all.sort_unstable();
+            all.dedup();
+            all
+        };
+        let namen = this
+            .uren_namen(
+                &run,
+                &collect("projectId"),
+                &collect("activiteitId"),
+                (None, None),
+                false,
+            )
+            .await
+            .unwrap_or_default();
+        // The invoice's relatie, and the hours that are not invoiced yet over the days of these hours
+        // (facturabel or not), read as uren_factureren reads them.
+        let factuur_id = factuur
+            .get("factuurId")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let factuur_relatie = this
+            .uren_record(
+                &run,
+                &format!("factuur/{factuur_id}"),
+                &format!("Factuur {nummer}"),
+            )
+            .await?
+            .get("relatieId")
+            .and_then(Value::as_u64)
+            .filter(|r| *r != 0)
+            .ok_or_else(|| Halt::Error(format!("Factuur {nummer} heeft geen relatie")))?;
+        let mut dagen = Vec::new();
+        for (id, uur) in &uren {
+            let dag = uur.get("datum").and_then(datum_of).ok_or_else(|| {
+                Halt::Error(format!(
+                    "e-Boekhouden gaf urenregel {id} zonder datum terug"
+                ))
+            })?;
+            dagen.push(dag);
+        }
+        let (van, tot) = (
+            dagen.iter().min().copied().unwrap_or_else(today),
+            dagen.iter().max().copied().unwrap_or_else(today),
+        );
+        let filters = factureren_filters(
+            Some(&dashed(van)),
+            Some(&dashed(tot)),
+            None,
+            None,
+            None,
+            ZoekenIn::NogNietGefactureerd,
+            true,
+        )?;
+        let lijst = this.uren_alle_rijen(&run, &filters).await?;
+        let records: Vec<Value> = uren.iter().map(|(_, u)| u.clone()).collect();
+        let projecten = this.uren_project_relaties(&run, &records).await?;
+        let built = factureren::uren_bij_factuur(
+            &factuur,
+            factuur_relatie,
+            &uren,
+            &lijst,
+            &projecten,
+            &namen,
+        )?;
+        Ok(Plan::new(built, true, move |this, run, built| async move {
+            this.change_done(&run, "POST", "uur/bestaand/factureren", Some(&built.body))
+                .await
+        }))
     }
 
     #[tool(
@@ -1468,15 +1601,23 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Factuurinstellingen gewijzigd",
-            move |this, run, args| async move {
-                let (_, now) = this.uren_instellingen(&run).await?;
-                let (eenheden, sjablonen) = this.uren_instelling_keuzes(&run).await?;
-                let built = instellingen_gewijzigd(&args, &now, &eenheden, &sjablonen)?;
-                this.approve(&run, TOOL, &built, true).await?;
-                this.change(&run, "PUT", "factuurSetting", Some(&built.body))
-                    .await
-            },
+            Self::plan_uren_factuurinstellingen_wijzigen,
         )
         .await
+    }
+
+    /// What `uren_factuurinstellingen_wijzigen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_uren_factuurinstellingen_wijzigen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: FactuurinstellingenWijzigenArgs,
+    ) -> Result<Plan, Halt> {
+        let (_, now) = this.uren_instellingen(&run).await?;
+        let (eenheden, sjablonen) = this.uren_instelling_keuzes(&run).await?;
+        let built = instellingen_gewijzigd(&args, &now, &eenheden, &sjablonen)?;
+        Ok(Plan::new(built, true, move |this, run, built| async move {
+            this.change(&run, "PUT", "factuurSetting", Some(&built.body))
+                .await
+        }))
     }
 }

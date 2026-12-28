@@ -215,6 +215,10 @@ fn the_source_names_no_filing_path_and_reaches_e_boekhouden_only_through_the_gua
                 || rest.starts_with("btwaangifte_icp_router()")
                 || rest.starts_with("btwaangifte_betaal_router()")
                 || rest.starts_with("new(")
+                // The reading half of a tool of this part, whose body is scanned here too.
+                || rest.starts_with("plan_btwaangifte_")
+                || rest.starts_with("plan_suppletie_")
+                || rest.starts_with("plan_icp_")
                 || rest.chars().next().is_some_and(char::is_uppercase),
             "Self::{}",
             &rest[..rest.len().min(30)]
@@ -255,13 +259,14 @@ fn the_pay_request_builds_one_path_and_runs_only_after_approval_in_its_tool() {
         "its mentions in the two module docs and its one call"
     );
     let tool = without_tests(include_str!("betaallink.rs"));
-    let approve = tool
-        .find("this.approve(&run, TOOL, &built, true)")
-        .expect("the tool asks, with danger");
+    // What a plan carries out runs after the approval only (`write_tool`), and `Lezer` cannot make the request.
+    let plan = tool.find("Ok(Plan::new(").expect("the tool makes a plan");
+    let danger: String = tool[plan..].split_whitespace().take(3).collect();
+    assert_eq!(danger, "Ok(Plan::new(built,true,", "it asks, with danger");
     let call = tool
         .find("this.btwaangifte_betaling_starten(")
         .expect("the tool makes the request");
-    assert!(approve < call, "the request comes after the approval");
+    assert!(plan < call, "the request comes after the approval");
     assert_eq!(
         tool.matches("this.btwaangifte_betaling_starten(").count(),
         1
@@ -578,6 +583,40 @@ impl Harness {
     }
 
     async fn call(&self, tool: &str, arguments: Value) -> (bool, String) {
+        let kaart = crate::tools::akkoord::tests::meekijken(&self.state, tool, &arguments, || {
+            let seen = self.seen.lock().unwrap();
+            seen.iter()
+                .filter(|(method, path, _)| {
+                    let opent = path.contains("aangifte/pay/") || path.contains("icpopgave/20");
+                    (method != "GET" && path != "auth") || opent
+                })
+                .count()
+        })
+        .await;
+        let (is_error, text) = self.call_only(tool, arguments).await;
+        // What the tool puts in front of the user, `akkoord` can show; what it refuses, there is no card for.
+        // Two exceptions: a link that is there already needs no yes, and a line of an ICP-opgave can only be
+        // found by opening the opgave, which e-Boekhouden keeps.
+        let fout = kaart
+            .as_ref()
+            .and_then(|k| k["fout"].as_str())
+            .unwrap_or_default()
+            .to_owned();
+        let bekend = (tool == "btwaangifte_betaallink" && fout.contains("geen goedkeuring nodig"))
+            || ([
+                "icp_opgave_wijzigen",
+                "icp_regel_wijzigen",
+                "icp_regel_verwijderen",
+            ]
+            .contains(&tool)
+                && fout == crate::stand::NIET_TIJDENS_VOORBEELD);
+        if let Some(kaart) = kaart.filter(|_| !bekend) {
+            assert_eq!(kaart["ok"], !is_error, "{tool}: {kaart} against {text}");
+        }
+        (is_error, text)
+    }
+
+    async fn call_only(&self, tool: &str, arguments: Value) -> (bool, String) {
         let response = self
             .post(json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": tool, "arguments": arguments}}))
             .await;

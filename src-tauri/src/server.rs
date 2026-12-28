@@ -19,6 +19,12 @@
 //!   deleting, sending and far-reaching changes. Only for a server that a phone approval of the user opens,
 //!   such as the Bifrost gateway's mcp-gate (Face ID, then open for a few hours). EB MCP still cannot check the
 //!   yes in the chat itself.
+//! - `AKKOORD_SLEUTEL` (optional, at least 32 characters): the secret this server shares with the approval service
+//!   `akkoord` of the gateway, and `AKKOORD_DOEL`, the name `akkoord` has for this server. With both, the tools
+//!   `akkoord_voorbeeld` and `akkoord_uitvoeren` exist (tools/akkoord.rs): `akkoord` shows the user a card with
+//!   every change and carries out what they approved, each with a proof signed with the secret.
+//! - `AKKOORD_ALLEEN` (default `false`): a change that asks approval goes through `akkoord` only; `akkoord_geven`,
+//!   `uitvoeren` and the queue refuse it. What an account allows without approval still runs.
 //! - `EB_MCP_FILES` (optional, an existing folder): the only folder a tool reads a file from by path (`pad`) or
 //!   saves a file in (`map`). Without it both are refused, and a file comes in the call or through the upload
 //!   service (upload.rs). A path is followed through its links first, so a link out of the folder is refused.
@@ -34,7 +40,8 @@ use uuid::Uuid;
 use crate::accounts::AccountStore;
 use crate::ebapi::EbClient;
 use crate::signin::{SessionJar, SigninEvent, SigninView};
-use crate::state::{AppEvent, AppState};
+use crate::state::{AppEvent, AppState, now_ms};
+use crate::tools::{Akkoord, Sleutel};
 use crate::{approvals, creds, logstore, mcp, signin};
 
 /// How the server was asked to run.
@@ -47,6 +54,8 @@ pub struct Config {
     pub idle_minutes: u32,
     pub chat_approval: bool,
     pub chat_approval_danger: bool,
+    pub akkoord: Option<Sleutel>,
+    pub akkoord_alleen: bool,
     pub files: Option<PathBuf>,
     pub credentials: HashMap<Uuid, (String, String)>,
 }
@@ -108,6 +117,18 @@ impl Config {
                 "EB_MCP_CHAT_APPROVAL_DANGER vraagt ook EB_MCP_CHAT_APPROVAL=true".to_owned(),
             );
         }
+        let gezet = |name: &str| {
+            var(name)
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        };
+        let akkoord = gezet("AKKOORD_SLEUTEL")
+            .map(|sleutel| {
+                let doel = gezet("AKKOORD_DOEL").unwrap_or_default();
+                Sleutel::new(&sleutel, &doel, now_ms() / 1000)
+            })
+            .transpose()?;
+        let akkoord_alleen = flag(gezet("AKKOORD_ALLEEN"), false, "AKKOORD_ALLEEN")?;
         let files = match var("EB_MCP_FILES")
             .map(|f| f.trim().to_owned())
             .filter(|f| !f.is_empty())
@@ -144,6 +165,8 @@ impl Config {
                 idle_minutes,
                 chat_approval,
                 chat_approval_danger,
+                akkoord,
+                akkoord_alleen,
                 files,
                 credentials,
             },
@@ -215,6 +238,12 @@ pub async fn run(config: Config, accounts: AccountStore) -> Result<(), String> {
     state.set_headless();
     state.set_chat_approval(config.chat_approval);
     state.set_chat_approval_danger(config.chat_approval_danger);
+    // Before the router is made: without the key the tools of `akkoord` do not exist.
+    let akkoord = config.akkoord.is_some();
+    if let Some(sleutel) = config.akkoord {
+        state.set_akkoord(Akkoord::new(sleutel));
+    }
+    state.set_akkoord_alleen(config.akkoord_alleen);
     crate::tools::limit_files_to(config.files.clone());
 
     let signing = state.clone();
@@ -273,7 +302,7 @@ pub async fn run(config: Config, accounts: AccountStore) -> Result<(), String> {
     });
 
     log::info!(
-        "EB MCP {} serves {} on {} (hosts {}), {} account(s), Blijf ingelogd {}, akkoord in de chat {}{}, bestanden {}",
+        "EB MCP {} serves {} on {} (hosts {}), {} account(s), Blijf ingelogd {}, akkoord in de chat {}{}, dienst akkoord {}{}, bestanden {}",
         env!("CARGO_PKG_VERSION"),
         mcp::PATH,
         config.listen,
@@ -283,6 +312,12 @@ pub async fn run(config: Config, accounts: AccountStore) -> Result<(), String> {
         if config.chat_approval { "aan" } else { "uit" },
         if config.chat_approval_danger {
             " (ook verwijderen, versturen en ingrijpend)"
+        } else {
+            ""
+        },
+        if akkoord { "aan" } else { "uit" },
+        if config.akkoord_alleen {
+            " (enige weg)"
         } else {
             ""
         },
@@ -442,6 +477,37 @@ mod tests {
         assert!(error.contains("EB_MCP_FILES"), "{error}");
         let file = env(dir.join("accounts.json").display().to_string());
         assert!(Config::from(|n| file.get(n).cloned()).is_err());
+    }
+
+    /// The approval service is off unless its secret is there, and half a configuration stops the start.
+    #[test]
+    fn reads_the_settings_of_akkoord() {
+        let (dir, _) = dir_with_account();
+        let config = |set: &[(&str, &str)]| {
+            Config::from(|name| match name {
+                "EB_MCP_TOKEN" => Some("x".repeat(40)),
+                "EB_MCP_DATA" => Some(dir.display().to_string()),
+                _ => set
+                    .iter()
+                    .find(|(n, _)| *n == name)
+                    .map(|(_, v)| (*v).to_owned()),
+            })
+            .map(|(config, _)| (config.akkoord.is_some(), config.akkoord_alleen))
+        };
+        let lang = "s".repeat(32);
+        assert_eq!(config(&[]), Ok((false, false)));
+        let leeg = [("AKKOORD_SLEUTEL", " "), ("AKKOORD_ALLEEN", "")];
+        assert_eq!(config(&leeg), Ok((false, false)));
+        let doel = ("AKKOORD_DOEL", "eboekhouden_wijzigen");
+        let sleutel = ("AKKOORD_SLEUTEL", lang.as_str());
+        assert_eq!(config(&[sleutel, doel]), Ok((true, false)));
+        // Closed without a key too: then nothing that asks approval gets through.
+        assert_eq!(config(&[("AKKOORD_ALLEEN", "true")]), Ok((false, true)));
+        assert!(config(&[sleutel]).unwrap_err().contains("AKKOORD_DOEL"));
+        let kort = config(&[("AKKOORD_SLEUTEL", "geheim"), doel]).unwrap_err();
+        assert!(kort.contains("AKKOORD_SLEUTEL"), "{kort}");
+        assert!(!kort.contains("geheim"), "{kort}");
+        assert!(config(&[("AKKOORD_ALLEEN", "misschien")]).is_err());
     }
 
     /// Approving deleting, sending and far-reaching changes in the chat is asked for, and only with chat approval.

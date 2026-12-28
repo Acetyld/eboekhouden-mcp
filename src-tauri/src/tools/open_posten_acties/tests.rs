@@ -981,19 +981,23 @@ mod end_to_end {
 
     /// An MCP client on a session with the server: calls a tool and gives whether it is an error, and its text.
     struct Client {
+        state: Arc<AppState>,
+        seen: Seen,
         http: reqwest::Client,
         url: String,
         session: Option<String>,
     }
 
     impl Client {
-        async fn start(state: Arc<AppState>) -> Self {
+        async fn start(state: Arc<AppState>, seen: Seen) -> Self {
             const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
-            let mcp = crate::mcp::router(state, Arc::new(RwLock::new(TOKEN.to_owned())));
+            let mcp = crate::mcp::router(state.clone(), Arc::new(RwLock::new(TOKEN.to_owned())));
             tokio::spawn(async move { axum::serve(listener, mcp).await.unwrap() });
             let mut client = Self {
+                state,
+                seen,
                 http: reqwest::Client::new(),
                 url: format!("http://127.0.0.1:{port}{}", crate::mcp::PATH),
                 session: None,
@@ -1026,6 +1030,23 @@ mod end_to_end {
         }
 
         async fn call(&self, tool: &str, arguments: Value) -> (bool, String) {
+            let kaart =
+                crate::tools::akkoord::tests::meekijken(&self.state, tool, &arguments, || {
+                    let seen = self.seen.lock().unwrap();
+                    seen.iter()
+                        .filter(|(what, _)| !what.starts_with("GET ") && what != "POST auth")
+                        .count()
+                })
+                .await;
+            let (is_error, text) = self.call_only(tool, arguments).await;
+            // What the tool puts in front of the user, `akkoord` can show; what it refuses, there is no card for.
+            if let Some(kaart) = kaart {
+                assert_eq!(kaart["ok"], !is_error, "{tool}: {kaart} against {text}");
+            }
+            (is_error, text)
+        }
+
+        async fn call_only(&self, tool: &str, arguments: Value) -> (bool, String) {
             let body = self
                 .post(json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": tool, "arguments": arguments}}))
                 .await
@@ -1064,7 +1085,7 @@ mod end_to_end {
         let account = state.accounts.add(input(Rights::AUTO)).unwrap();
         state.jar_put("sessie", vec![("auth-token".into(), "jwt".into())]);
         state.add_session(account.id, &account.label, "sessie");
-        let client = Client::start(state.clone()).await;
+        let client = Client::start(state.clone(), seen.clone()).await;
         let changes = || {
             seen.lock()
                 .unwrap()
@@ -1291,7 +1312,7 @@ mod end_to_end {
         let account = state.accounts.add(input(Rights::OFF)).unwrap();
         state.jar_put("sessie", vec![("auth-token".into(), "jwt".into())]);
         state.add_session(account.id, &account.label, "sessie");
-        let client = Client::start(state.clone()).await;
+        let client = Client::start(state.clone(), seen.clone()).await;
         let changes = || {
             seen.lock()
                 .unwrap()

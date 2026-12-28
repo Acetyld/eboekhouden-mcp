@@ -122,7 +122,8 @@ fn refuse_filing(path: &str) -> Result<(), String> {
 }
 
 // requests:start
-impl EbMcp {
+
+impl Lezer {
     /// A read of this part, never one that files.
     async fn btwaangifte_get(
         &self,
@@ -133,7 +134,9 @@ impl EbMcp {
         refuse_filing(path)?;
         self.fetch(run, path, query).await
     }
+}
 
+impl EbMcp {
     /// A change of this part, after its approval, never one that files.
     async fn btwaangifte_send(
         &self,
@@ -160,7 +163,7 @@ impl EbMcp {
 }
 // requests:end
 
-impl EbMcp {
+impl Lezer {
     /// Every row of a grid, page by page, as named rows; `query` holds the grid's own filters.
     async fn btwaangifte_rows(
         &self,
