@@ -1005,7 +1005,9 @@ impl Klaar {
                 .cloned()
                 .map(|mut l| {
                     if l.value == *nummer && is_nummer(&l.label) {
-                        l.value = format!("het eerstvolgende vrije nummer, nu {nummer}");
+                        l.value = format!(
+                            "het eerstvolgende vrije nummer, nu {nummer} (kan nog hoger worden)"
+                        );
                     }
                     l
                 })

@@ -989,7 +989,7 @@ async fn the_other_write_tools_get_a_card_and_go_out_with_it() {
         (
             "offerte_toevoegen",
             json!({"relatie_id": 3, "regels": [regel]}),
-            &["volgende vrije nummer, nu OF-8", "Voorbeeldklant"],
+            &["nu OF-8 (kan nog hoger worden)", "Voorbeeldklant"],
         ),
         (
             "offerte_wijzigen",
@@ -1914,7 +1914,7 @@ async fn the_next_free_number_is_not_part_of_the_yes() {
     let (kaart, bewijs) = proef.kaart(&opdracht).await;
     let tekst = kaart["delen"].to_string();
     assert!(
-        tekst.contains("eerstvolgende vrije nummer, nu F00009"),
+        tekst.contains("eerstvolgende vrije nummer, nu F00009 (kan nog hoger worden)"),
         "{kaart}"
     );
     assert!(
