@@ -3585,8 +3585,15 @@ impl EbMcp {
         )]))
     }
 
-    /// The router of tools.rs itself plus the one of every part.
+    /// The router of tools.rs itself plus the one of every part. Made once: every MCP session has its own list of
+    /// tools, and they share the descriptions, which are by far the largest part of a session.
     fn routers() -> ToolRouter<Self> {
+        static ALL: std::sync::LazyLock<ToolRouter<EbMcp>> =
+            std::sync::LazyLock::new(EbMcp::make_routers);
+        ALL.clone()
+    }
+
+    fn make_routers() -> ToolRouter<Self> {
         let mut all = Self::tool_router()
             + Self::afschrift_router()
             + Self::mijn_gegevens_router()
@@ -7524,6 +7531,24 @@ impl ServerHandler for EbMcp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every MCP session makes its own server. The descriptions of the tools are over a megabyte, so they are shared.
+    #[test]
+    fn the_sessions_share_the_descriptions_of_the_tools() {
+        let state = Arc::new(crate::state::testing::state_with(
+            Default::default(),
+            "http://127.0.0.1:9/v1/api/",
+        ));
+        let (one, two) = (EbMcp::new(state.clone()), EbMcp::new(state));
+        assert!(one.tool_router.map.len() > 100);
+        for (name, route) in &one.tool_router.map {
+            let other = &two.tool_router.map[name];
+            assert!(
+                Arc::ptr_eq(&route.attr.input_schema, &other.attr.input_schema),
+                "{name}"
+            );
+        }
+    }
 
     #[test]
     fn server_instructions_say_what_the_chat_may_approve() {

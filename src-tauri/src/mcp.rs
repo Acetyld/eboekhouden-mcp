@@ -18,11 +18,15 @@ use rmcp::transport::streamable_http_server::{
 use crate::state::AppState;
 use crate::tools::EbMcp;
 
+mod idle;
+
 pub const PORT: u16 = 47821;
 pub const PATH: &str = "/mcp";
 
-/// How long an MCP session may sit unused before EB MCP forgets it.
+/// How long an MCP session may sit unused before the app forgets it.
 const SESSION_IDLE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+/// The same for `eb-mcp-server`: a gateway opens sessions all day and need not close them.
+pub const SERVER_SESSION_IDLE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 pub fn url() -> String {
     format!("http://127.0.0.1:{PORT}{PATH}")
@@ -34,12 +38,19 @@ pub fn router(state: Arc<AppState>, token: Arc<RwLock<String>>) -> Router {
         state,
         token,
         &["127.0.0.1".to_owned(), "localhost".to_owned()],
+        None,
     )
 }
 
 /// The HTTP app for requests that name one of `hosts` in their Host header (without the port). The app takes
-/// loopback only; `eb-mcp-server` also the name the gateway reaches it by on their own network.
-pub fn router_for(state: Arc<AppState>, token: Arc<RwLock<String>>, hosts: &[String]) -> Router {
+/// loopback only; `eb-mcp-server` also the name the gateway reaches it by on their own network. With `forget_after`
+/// a session that nobody used for that long is forgotten (idle.rs), which takes a tokio runtime.
+pub fn router_for(
+    state: Arc<AppState>,
+    token: Arc<RwLock<String>>,
+    hosts: &[String],
+    forget_after: Option<std::time::Duration>,
+) -> Router {
     let mut config = StreamableHttpServerConfig::default()
         .with_allowed_hosts(hosts.iter().cloned())
         // An empty allow list plus enforcement: any request with an Origin header is refused.
@@ -49,16 +60,22 @@ pub fn router_for(state: Arc<AppState>, token: Arc<RwLock<String>>, hosts: &[Str
     // pauses longer than that all the time (the user reads, approves, has lunch), and its first call after
     // the pause then failed. A session costs next to nothing here and ends with the app, so it may sit unused
     // for a day; a client that outlasts even that starts a new one (the bridge does so by itself).
+    // With `forget_after` idle.rs ends the sessions, and rmcp's own limit, which also ends one that is in use, is off.
     let mut sessions = LocalSessionManager::default();
-    sessions.session_config.keep_alive = Some(SESSION_IDLE);
+    sessions.session_config.keep_alive = forget_after.is_none().then_some(SESSION_IDLE);
+    let sessions = Arc::new(sessions);
     let service = StreamableHttpService::new(
         move || Ok(EbMcp::new(state.clone())),
-        Arc::new(sessions),
+        sessions.clone(),
         config,
     );
-    Router::new()
-        .nest_service(PATH, service)
-        .layer(middleware::from_fn_with_state(token, require_token))
+    let mut router = Router::new().nest_service(PATH, service);
+    if let Some(after) = forget_after {
+        let usage = Arc::default();
+        idle::forget(&usage, sessions, after);
+        router = router.layer(middleware::from_fn_with_state(usage, idle::count));
+    }
+    router.layer(middleware::from_fn_with_state(token, require_token))
 }
 
 async fn require_token(
@@ -419,6 +436,14 @@ mod tests {
 
     /// A stand-in for e-Boekhouden's API with the three calls a new mutatie needs, keeping what it was sent.
     async fn eboekhouden(seen: Arc<std::sync::Mutex<Vec<serde_json::Value>>>) -> String {
+        eboekhouden_after(seen, std::time::Duration::ZERO).await
+    }
+
+    /// The same, but it books only after `wait`.
+    async fn eboekhouden_after(
+        seen: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        wait: std::time::Duration,
+    ) -> String {
         use axum::routing::{get, post};
         let app = axum::Router::new()
             .route(
@@ -450,6 +475,7 @@ mod tests {
                 post(move |axum::Json(body): axum::Json<serde_json::Value>| {
                     let seen = seen.clone();
                     async move {
+                        tokio::time::sleep(wait).await;
                         seen.lock().unwrap().push(body);
                         axum::Json(serde_json::json!({"mutNr": 3908, "mutId": 4770877556u64}))
                     }
@@ -904,6 +930,143 @@ mod tests {
         );
     }
 
+    /// On the server a session nobody uses is forgotten: its id gets the 404 on which a client starts a new one,
+    /// and what was signed in or waited for approval is still there. A session with a call that still runs, with
+    /// a stream that is still open or with one call after the other is in use, however long that takes.
+    #[tokio::test]
+    async fn the_server_forgets_only_sessions_nobody_uses() {
+        use crate::accounts::{AccountInput, Rights, Store};
+        use std::time::Duration;
+        const IDLE: Duration = Duration::from_secs(1);
+        const LONGER: Duration = Duration::from_millis(2500);
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let state = Arc::new(crate::state::testing::state_with(
+            Arc::new(crate::state::testing::FakeJar::default()),
+            &eboekhouden_after(seen.clone(), LONGER).await,
+        ));
+        state.set_headless();
+        state.set_chat_approval(true);
+        let account = state
+            .accounts
+            .add(AccountInput {
+                label: "Studio Noord".into(),
+                username: "lisa@studionoord.example".into(),
+                store: Store::System,
+                op_ref: None,
+                op_title: None,
+                op_vault: None,
+                rights: Rights::ASK,
+            })
+            .unwrap();
+        state.jar_put("sessie", vec![("auth-token".into(), "jwt".into())]);
+        state.add_session(account.id, &account.label, "sessie");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}{PATH}", listener.local_addr().unwrap());
+        let mcp = router_for(
+            state.clone(),
+            Arc::new(RwLock::new(TOKEN.to_owned())),
+            &["127.0.0.1".to_owned()],
+            Some(IDLE),
+        );
+        tokio::spawn(async move { axum::serve(listener, mcp).await.unwrap() });
+
+        let http = reqwest::Client::new();
+        let request = |method: reqwest::Method, session: Option<&str>| {
+            let request = http
+                .request(method, &url)
+                .bearer_auth(TOKEN)
+                .header("accept", "application/json, text/event-stream")
+                .header("mcp-protocol-version", "2025-06-18");
+            match session {
+                Some(id) => request.header("mcp-session-id", id),
+                None => request,
+            }
+        };
+        let post = |body: serde_json::Value, session: Option<&str>| {
+            request(reqwest::Method::POST, session).json(&body).send()
+        };
+        let open = async || {
+            let init = post(
+                serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}}),
+                None,
+            )
+            .await
+            .unwrap();
+            let id = init.headers()["mcp-session-id"]
+                .to_str()
+                .unwrap()
+                .to_owned();
+            init.text().await.unwrap();
+            let ready =
+                serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+            post(ready, Some(&id)).await.unwrap();
+            id
+        };
+        let call = async |session: &str, name: &str, arguments: serde_json::Value| {
+            let sent = post(
+                serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": name, "arguments": arguments}}),
+                Some(session),
+            )
+            .await
+            .unwrap();
+            assert_eq!(sent.status(), 200, "{name}");
+            answer_of(sent.text().await.unwrap())
+        };
+        let list = async |session: &str| {
+            let list = serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"});
+            post(list, Some(session)).await.unwrap().status()
+        };
+
+        let all = futures_util::future::join3(
+            async {
+                let session = open().await;
+                let booking = serde_json::json!({
+                    "soort": "geld_uitgegeven", "datum": "2026-11-06", "rekening": "1010", "omschrijving": "Parkeergarage",
+                    "regels": [{"tegenrekening": "4550", "bedrag": 2}], "bankregel_id": 465233844u64
+                });
+                let (is_error, text) = call(&session, "mutatie_toevoegen", booking).await;
+                assert!(!is_error, "{text}");
+                let id = waiting_id(&text);
+                let waiting: serde_json::Value = serde_json::from_str(&text).unwrap();
+                tokio::time::sleep(LONGER).await;
+                assert_eq!(list(&session).await, 404);
+
+                // Another session approves it: neither the proposal nor the sign-in went with the first one. The
+                // booking takes longer than a session may sit unused, and the session is still there after it.
+                let session = open().await;
+                let yes = serde_json::json!({"voorstel_id": id, "administratie": waiting["account"], "wijziging": waiting["titel"], "details": waiting["details"]});
+                let (is_error, text) = call(&session, "akkoord_geven", yes).await;
+                assert!(!is_error && text.contains("\"uitgevoerd\""), "{text}");
+                assert_eq!(list(&session).await, 200, "after a long call");
+                assert_eq!(seen.lock().unwrap().len(), 1);
+            },
+            async {
+                let session = open().await;
+                let stream = request(reqwest::Method::GET, Some(&session))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(stream.status(), 200);
+                tokio::time::sleep(LONGER).await;
+                assert_eq!(list(&session).await, 200, "a stream is open");
+                drop(stream);
+                tokio::time::sleep(LONGER).await;
+                assert_eq!(list(&session).await, 404, "the stream was closed");
+            },
+            async {
+                let session = open().await;
+                for _ in 0..25 {
+                    assert_eq!(list(&session).await, 200, "one after the other");
+                    tokio::time::sleep(IDLE / 10).await;
+                }
+            },
+        );
+        // Forgetting must not get in the way of what goes on, so nothing here may hang.
+        tokio::time::timeout(Duration::from_secs(60), all)
+            .await
+            .expect("the server answers");
+    }
+
     /// `inloggen` starts the sign-in the app's own button starts, waits for its end and tells how it went.
     /// `eb-mcp-server`: no window to approve in. A change waits with its lines for the AI client to show, goes
     /// out only through `akkoord_geven` with the user's words, and the history says it was approved in the chat.
@@ -939,6 +1102,7 @@ mod tests {
             state.clone(),
             Arc::new(RwLock::new(TOKEN.to_owned())),
             &["eb-mcp".to_owned()],
+            Some(SERVER_SESSION_IDLE),
         );
         tokio::spawn(async move { axum::serve(listener, mcp).await.unwrap() });
         let http = reqwest::Client::new();
