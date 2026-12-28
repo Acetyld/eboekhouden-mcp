@@ -639,6 +639,22 @@ impl AppState {
         }
     }
 
+    /// Ties a call of `akkoord` to the session of this account as it is now, before its account is read; without a
+    /// session, to none. `false` while a sign-in runs: which books it ends in is not known yet.
+    pub fn zet_vast(&self, account_id: Uuid, stand: &crate::stand::Stand) -> bool {
+        if self.signins.state_of(account_id).0 {
+            return false;
+        }
+        let key = self
+            .sessions
+            .read()
+            .unwrap()
+            .get(&account_id)
+            .map(|s| s.key.clone())
+            .unwrap_or_default();
+        stand.zelfde_sessie(&key)
+    }
+
     /// Signs in once more when the session expired, before `akkoord_uitvoeren` prepares its change. From there on
     /// nothing signs in (`revive`), so what is prepared and what goes out are in the same session.
     pub async fn wek(&self, account_id: Uuid) {

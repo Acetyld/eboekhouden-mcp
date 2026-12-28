@@ -39,11 +39,12 @@ use lezer::{Lezer, Plan, editor_document};
 /// The answer of every way to approve that `AKKOORD_ALLEEN` closed.
 /// The write tools that leave a trace before the approval: a message that is opened counts as read, an ICP-opgave
 /// that is opened may be made, and the sjabloon editor opens a session.
-const VOORBEREIDEN_LAAT_SPOOR: [&str; 4] = [
-    "bericht_versturen",
-    "icp_regel_verwijderen",
-    "icp_regel_wijzigen",
-    "sjabloon_wijzigen",
+/// With each whether it is the heavier kind of change (`Kind::of`).
+const VOORBEREIDEN_LAAT_SPOOR: [(&str, bool); 4] = [
+    ("bericht_versturen", true),
+    ("icp_regel_verwijderen", true),
+    ("icp_regel_wijzigen", true),
+    ("sjabloon_wijzigen", false),
 ];
 
 pub const ALLEEN_AKKOORD: &str = "Deze wijziging vraagt goedkeuring, en op deze server gaat dat alleen via akkoord. Er is niets gewijzigd. Zet de wijziging daar klaar met boekingen_klaarzetten (actie is de naam van de schrijftool, gegevens zijn zijn argumenten): de gebruiker krijgt dan een kaart te zien en keurt hem daar goed.";
@@ -1699,8 +1700,9 @@ impl EbMcp {
         // These do something at e-Boekhouden while they prepare: with approval only through `akkoord` they stop
         // before that, not at `approve`.
         if self.state.akkoord_alleen()
-            && VOORBEREIDEN_LAAT_SPOOR.contains(&tool)
-            && kinds.iter().all(|&k| rights.level(k) != Level::Auto)
+            && VOORBEREIDEN_LAAT_SPOOR.iter().any(|&(naam, heavier)| {
+                naam == tool && rights.level(Kind::of(tool, heavier)) != Level::Auto
+            })
         {
             return Err(self.refuse(run, ALLEEN_AKKOORD.to_owned()));
         }

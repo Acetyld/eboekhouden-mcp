@@ -104,7 +104,7 @@ async fn eboekhouden(seen: Seen) -> String {
         )
         .route(
             "/v1/api/importregel/gridtable",
-            get(|| async { axum::Json(json!({"colMetadata": [{"name": "id"}], "data": [[1]], "rowCount": 4})) }),
+            get(|| async { axum::Json(json!({"colMetadata": [{"name": "id"}], "data": [[31]], "rowCount": 1})) }),
         )
         .route(
             "/v1/api/vasteactivagroep",

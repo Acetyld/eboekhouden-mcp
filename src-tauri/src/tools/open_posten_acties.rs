@@ -400,7 +400,7 @@ impl Lezer {
         &self,
         run: &Run,
         args: &BetaalbestandMakenArgs,
-    ) -> Result<(Built, f64), Halt> {
+    ) -> Result<(Built, f64, Vec<(String, i64)>), Halt> {
         let posten = self
             .opa_open_posten(run, Kant::Crediteuren, &args.posten)
             .await?;
@@ -445,7 +445,18 @@ impl Lezer {
             naar_bank,
         )?;
         let totaal = built::round2(posten.iter().map(|p| built::round2(p.open)).sum());
-        Ok((built, totaal))
+        // What goes to which account, to compare with the file e-Boekhouden makes of it.
+        let betalingen = posten
+            .iter()
+            .filter_map(|post| {
+                let wie = begunstigden
+                    .iter()
+                    .find(|b| b.relatie_id == post.relatie_id)?;
+                let cents = (built::round2(post.open) * 100.0).round() as i64;
+                Some((wie.iban.clone(), cents))
+            })
+            .collect();
+        Ok((built, totaal, betalingen))
     }
 }
 
@@ -780,11 +791,11 @@ impl EbMcp {
     ) -> Result<Plan, Halt> {
         // The folder is checked before anything is asked, so a wrong one never costs a made file.
         let dir = download_dir(args.map.as_deref())?;
-        let (built, totaal) = this.opa_betaalbestand(&run, &args).await?;
+        let (built, totaal, _) = this.opa_betaalbestand(&run, &args).await?;
         Ok(Plan::new(built, true, move |this, run, built| async move {
             // The approval may have waited: an amount, an IBAN or the own IBAN may have changed since, and the
             // user approved the payments as they were shown.
-            let (nu, _) = this.opa_betaalbestand(&run, &args).await.map_err(|e| match e {
+            let (nu, _, betalingen) = this.opa_betaalbestand(&run, &args).await.map_err(|e| match e {
                 Halt::Error(e) | Halt::Refused(e) => Halt::Error(format!("{e}. Na het akkoord is alles opnieuw gelezen; er is geen betaalbestand gemaakt")),
             })?;
             if nu.body != built.body || nu.lines != built.lines {
@@ -837,8 +848,6 @@ impl EbMcp {
                     args.posten.len()
                 ));
             }
-            // The yes on a card was for these payments together: a file with fewer of them stays here.
-            let minder = stand::nu().is_some() && aantal != args.posten.len() as u64;
             if let Some(bank) = built::field(&answer, "bankKoppel")
                 .and_then(Value::as_str)
                 .filter(|b| !b.is_empty())
@@ -856,6 +865,17 @@ impl EbMcp {
                     &run.client,
                 )
                 .await;
+            // The yes on a card was for these payments together: the file goes on to the bank only when it holds
+            // exactly those.
+            let anders = stand::nu().is_some()
+                && !(aantal == args.posten.len() as u64
+                    && call.ok()
+                    && file.as_ref().is_some_and(|(bytes, _)| {
+                        std::str::from_utf8(bytes).is_ok_and(|xml| {
+                            let eigen = built.body["iban"].as_str().unwrap_or_default();
+                            built::sepa_klopt(xml, eigen, &betalingen)
+                        })
+                    }));
             match file {
                 Some((bytes, header_name)) if call.ok() && !bytes.is_empty() => {
                     let name = header_name
@@ -886,10 +906,10 @@ impl EbMcp {
                     ))
                 }
             }
-            if args.naar_bank.unwrap_or(false) && minder {
+            if args.naar_bank.unwrap_or(false) && anders {
                 done["naar_bank"] = json!({
                     "uitkomst": "niet_verstuurd",
-                    "voor_de_gebruiker": "Er zitten niet precies de goedgekeurde betalingen in. Kijk bij de open posten welke erin zitten en bied het bestand daarna zelf bij de bank aan.",
+                    "voor_de_gebruiker": "EB MCP kon niet vaststellen dat er precies de goedgekeurde betalingen in zitten. Kijk bij de open posten welke erin zitten en bied het bestand daarna zelf bij de bank aan.",
                 });
             } else if args.naar_bank.unwrap_or(false) {
                 done["naar_bank"] = match ing_verzending(&answer) {

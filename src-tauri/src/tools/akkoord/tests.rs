@@ -31,6 +31,8 @@ struct Nep {
     gezien: Mutex<Vec<(String, Value)>>,
     /// The answer to the next changes; the last one stays.
     antwoorden: Mutex<Vec<Antwoord>>,
+    /// The payment file it gives, when it has one.
+    xml: Mutex<String>,
     /// Every read is answered as if nobody is signed in.
     uitgelogd: AtomicBool,
 }
@@ -72,6 +74,10 @@ impl Nep {
                     if method == Method::GET && !doet {
                         if nep.uitgelogd.load(Ordering::SeqCst) {
                             return StatusCode::UNAUTHORIZED.into_response();
+                        }
+                        let xml = nep.xml.lock().unwrap().clone();
+                        if path.ends_with("betaalbestand/download") && !xml.is_empty() {
+                            return xml.into_response();
                         }
                         return match nep.boek.lock().unwrap().get(&path) {
                             Some(value) => axum::Json(value.clone()).into_response(),
@@ -1220,9 +1226,11 @@ async fn a_statement_shows_each_line_and_goes_out_as_shown() {
             json!([[31, "Afschrijving", "CURSOR", "Geld uitgegeven", rekening]]),
         )
     };
+    let heel = |btw: &str| json!({"id": 31, "omschrijving": "CURSOR", "mutatieBtwCode": btw, "actief": 1, "kostenplaatsId": null});
     proef
         .nep
         .zet("importregel/gridtable", importregel("4560 Software"));
+    proef.nep.zet("importregel/31", heel("GEEN"));
     let csv = "Transactiedatum,Omschrijving,Bedrag in EUR\n2026-10-27,KOSTEN,\"-24,00\"\n2026-10-26,AL GEBOEKT,\"2.000,04\"\n2026-10-17,CURSOR,\"-48,26\"\n";
     let opdracht = |csv: &str| {
         let inhoud = base64::engine::general_purpose::STANDARD.encode(csv);
@@ -1258,6 +1266,11 @@ async fn a_statement_shows_each_line_and_goes_out_as_shown() {
     proef
         .nep
         .zet("importregel/gridtable", importregel("4550 Bankkosten"));
+    let uitkomst = proef.uitvoeren(&een, &kaart, &bewijs).await;
+    assert_eq!(uitkomst["status"], "gewijzigd", "{uitkomst}");
+    // The btw of a rule is not in the list, and counts too.
+    let (kaart, bewijs) = proef.kaart(&een).await;
+    proef.nep.zet("importregel/31", heel("HOOG_INK_21"));
     let uitkomst = proef.uitvoeren(&een, &kaart, &bewijs).await;
     assert_eq!(uitkomst["status"], "gewijzigd", "{uitkomst}");
     assert_eq!(proef.nep.gezien(), []);
@@ -1605,6 +1618,31 @@ async fn a_change_stays_in_the_session_it_was_prepared_in() {
     assert_eq!(proef.nep.gezien(), []);
 }
 
+/// A change that reads nothing first is tied to its session as well.
+#[tokio::test]
+async fn a_change_without_a_read_stays_in_its_session_too() {
+    let proef = Proef::new(Rights::ASK).await;
+    let stand = Stand::lezen(false);
+    let Ok(klaar) = proef.mcp.bereid_voor(&relatie(), &stand).await else {
+        panic!("prepared");
+    };
+    let account = klaar.run.account.clone();
+    proef
+        .state
+        .jar_put("andere", vec![("auth-token".into(), "jwt2".into())]);
+    proef
+        .state
+        .add_session(account.id, &account.label, "andere");
+    stand.uitvoeren();
+    let uit = stand::met(
+        stand.clone(),
+        (klaar.wijziging.doen)(proef.mcp.clone(), klaar.run.clone(), klaar.wijziging.built),
+    )
+    .await;
+    assert!(uit.is_err());
+    assert_eq!(proef.nep.gezien(), []);
+}
+
 /// Preparing a reply opens the message, which marks it as read. With `AKKOORD_ALLEEN` the tool stops before that.
 #[tokio::test]
 async fn akkoord_alleen_stops_before_anything_is_opened() {
@@ -1633,6 +1671,16 @@ async fn akkoord_alleen_stops_before_anything_is_opened() {
         .await;
         assert_eq!(fout, alleen, "{tekst}");
         assert_eq!(tekst.contains("klaarzetten"), alleen, "{tekst}");
+        if alleen {
+            // This one is always the heavier kind, also when plain changes go without approval.
+            proef.rechten(Rights {
+                heavy: Level::Ask,
+                ..Rights::AUTO
+            });
+            let regel = json!({"id": 1, "jaar": 2026, "periode_type": "kwartaal", "periode": 3, "bedrag": 5});
+            let (fout, tekst) = call(proef.state.clone(), "icp_regel_wijzigen", regel).await;
+            assert!(fout && tekst.contains("klaarzetten"), "{tekst}");
+        }
         let geopend: Vec<String> = proef.nep.gezien().into_iter().map(|g| g.0).collect();
         let verwacht: &[&str] = if alleen {
             &[]
@@ -1651,7 +1699,26 @@ async fn a_payment_file_with_fewer_payments_stays_here() {
     let opdracht = json!({"actie": "betaalbestand_maken", "gegevens": {"naar_bank": true, "map": dir.to_string_lossy(),
         "posten": [{"factuur": "F001", "relatie_id": 7}, {"factuur": "F002", "relatie_id": 7}]}})
     .to_string();
-    for aantal in [1, 2] {
+    let betaling = |iban: &str| {
+        format!(
+            "<CdtTrfTxInf><Amt><InstdAmt Ccy=\"EUR\">100.00</InstdAmt></Amt><CdtrAcct><Id><IBAN>{iban}</IBAN></Id></CdtrAcct></CdtTrfTxInf>"
+        )
+    };
+    let bestand = |twee: &str| {
+        json!(format!(
+            "<?xml version='1.0'?><Document><PmtInf><DbtrAcct><Id><IBAN>NL20INGB0001234567</IBAN></Id></DbtrAcct>{}{}</PmtInf></Document>",
+            betaling("NL91ABNA0417164300"),
+            betaling(twee)
+        ))
+    };
+    let goed = bestand("NL91ABNA0417164300");
+    for (aantal, xml, naar_bank) in [
+        (1, goed.clone(), false),
+        (2, goed.clone(), true),
+        // The right number of payments, to another account; and a file that is not there.
+        (2, bestand("NL20INGB0001234567"), false),
+        (2, Value::Null, false),
+    ] {
         let proef = Proef::new(Rights::ASK).await;
         let zet = |path: &str, value: Value| proef.nep.zet(path, value);
         let open = |factuur: &str| {
@@ -1686,10 +1753,9 @@ async fn a_payment_file_with_fewer_payments_stays_here() {
         );
         zet("administratie/iban", json!("NL20INGB0001234567"));
         zet("/bh/updatesessie.asp", json!("ok"));
-        zet(
-            "openpost/export/betaalbestand/download",
-            json!("<Document/>"),
-        );
+        if let Some(xml) = xml.as_str() {
+            *proef.nep.xml.lock().unwrap() = xml.to_owned();
+        }
         let (kaart, bewijs) = proef.kaart(&opdracht).await;
         assert_eq!(kaart["soort"], "ingrijpend");
         assert_eq!(proef.nep.gezien(), []);
@@ -1705,7 +1771,7 @@ async fn a_payment_file_with_fewer_payments_stays_here() {
             "{tekst}"
         );
         let gezien: Vec<String> = proef.nep.gezien().into_iter().map(|g| g.0).collect();
-        if aantal == 1 {
+        if !naar_bank {
             assert_eq!(gezien, ["POST openpost/export/betaalbestand"]);
             assert!(tekst.contains("niet naar de bank"), "{tekst}");
         } else {
@@ -1713,6 +1779,48 @@ async fn a_payment_file_with_fewer_payments_stays_here() {
         }
     }
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// What a subscription bills is in its lines, which the list does not show; and what e-Boekhouden made of it is in
+/// the outcome.
+#[tokio::test]
+async fn the_lines_of_a_subscription_are_part_of_the_yes() {
+    let proef = Proef::new(Rights::ASK).await;
+    factuur_73(&proef);
+    let zet = |path: &str, value: Value| proef.nep.zet(path, value);
+    zet("factuur/expiredabonnementencount", json!({"expired": 1}));
+    zet(
+        "abonnement/gridtable",
+        grid(
+            &["id", "nummer", "bedrijf", "expiratieDatum", "totaal"],
+            json!([[73, "Hosting", "Klant A", "2026-12-11T00:00:00", 121.0]]),
+        ),
+    );
+    zet("abonnement/73", json!({"id": 73, "nummer": "Hosting"}));
+    let opdracht = json!({"actie": "abonnementen_factureren", "gegevens": {}}).to_string();
+    let (kaart, bewijs) = proef.kaart(&opdracht).await;
+    assert!(kaart["delen"].to_string().contains("8000 Omzet"), "{kaart}");
+    zet("factuuritem/griditems", factuurregel(45, 100.0));
+    let uitkomst = proef.uitvoeren(&opdracht, &kaart, &bewijs).await;
+    assert_eq!(uitkomst["status"], "gewijzigd", "{uitkomst}");
+    assert_eq!(proef.nep.gezien(), []);
+
+    let gelukt = [Afloop::Gelukt];
+    let (status, tekst) = beoordeel(
+        &Ok(json!({"createdIds": [], "errorMessages": ["Geen e-mailadres"]})),
+        &gelukt,
+    );
+    assert_eq!(status, Status::Onbekend);
+    assert!(tekst.contains("Geen e-mailadres"), "{tekst}");
+    let (status, tekst) = beoordeel(
+        &Ok(json!({"createdIds": [4], "errorMessages": ["Geen e-mailadres"]})),
+        &gelukt,
+    );
+    assert_eq!(status, Status::Gedaan);
+    assert!(
+        tekst.contains("Gemaakte facturen: 1") && tekst.contains("Geen e-mailadres"),
+        "{tekst}"
+    );
 }
 
 /// The same path or upload with another content since the card: the yes was for the file as it was.

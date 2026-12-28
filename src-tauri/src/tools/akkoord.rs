@@ -499,12 +499,16 @@ impl EbMcp {
             // To carry out: a session that expired is signed in first, and the account read after it, because the
             // sign-in says in which books it is.
             self.state.wek(account.id).await;
-            account = self
-                .state
-                .accounts
-                .get(account.id)
-                .ok_or("Dit account staat niet meer in EB MCP.")?;
         }
+        // The session first and the account after it: signed in anew between the two, every call is refused.
+        if !self.state.zet_vast(account.id, stand) {
+            return Err("Er wordt net ingelogd bij dit account. Probeer het zo weer.".into());
+        }
+        account = self
+            .state
+            .accounts
+            .get(account.id)
+            .ok_or("Dit account staat niet meer in EB MCP.")?;
         let mogelijk = [Kind::of(&actie, false), Kind::of(&actie, true)];
         if mogelijk
             .iter()
@@ -675,6 +679,8 @@ impl EbMcp {
         self.lezer.vergeet();
         stand.uitvoeren();
         let titel = kaart::schoon(&wijziging.built.title);
+        let abonnementen =
+            (actie == "abonnementen_factureren").then(|| aantal_in(&wijziging.built.title));
         // In a task of its own, so a panic halfway still ends the record: the change may have gone out.
         let resultaat = tokio::spawn(stand::met(
             stand.clone(),
@@ -682,7 +688,18 @@ impl EbMcp {
         ))
         .await
         .unwrap_or_else(|_| Err(Halt::Error(CUT_OFF.to_owned())));
-        let (status, uitleg) = beoordeel(&resultaat, &stand.schrijvingen());
+        let (status, mut uitleg) = beoordeel(&resultaat, &stand.schrijvingen());
+        if let (Some(gevraagd), Ok(data)) = (abonnementen, &resultaat)
+            && let Some(gemaakt) = data
+                .get("createdIds")
+                .and_then(Value::as_array)
+                .map(Vec::len)
+            && gemaakt != gevraagd
+        {
+            uitleg.push_str(&format!(
+                " Let op: goedgekeurd voor {gevraagd} abonnementen, gemaakt {gemaakt} facturen."
+            ));
+        }
         self.rond_af(&run, id, resultaat, status, &uitleg);
         log::info!(
             "akkoord_uitvoeren: {actie} {} {}",
@@ -770,12 +787,14 @@ fn opmerking(data: &Value) -> Option<String> {
         .get("let_op_aantal")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let fouten: Vec<&str> = data
-        .get("fouten")
-        .and_then(Value::as_array)
-        .into_iter()
+    let fouten: Vec<String> = ["fouten", "errorMessages"]
+        .iter()
+        .filter_map(|veld| data.get(*veld)?.as_array())
         .flatten()
-        .filter_map(Value::as_str)
+        .map(|fout| {
+            fout.as_str()
+                .map_or_else(|| fout.to_string(), str::to_owned)
+        })
         .collect();
     let fouten = (!fouten.is_empty()).then(|| format!("Niet gelukt: {}", fouten.join("; ")));
     let alles: Vec<String> = [
@@ -808,6 +827,18 @@ fn beoordeel(resultaat: &Result<Value, Halt>, schrijvingen: &[Afloop]) -> Einde 
                 );
                 let wel = resultaatregels(data).join(" ");
                 return (Status::Onbekend, format!("{uitleg} {wel}"));
+            }
+            // Invoices for subscriptions: what e-Boekhouden made and what it could not make come side by side.
+            let gemaakt = data
+                .get("createdIds")
+                .and_then(Value::as_array)
+                .map(Vec::len);
+            if gemaakt == Some(0) {
+                let wat = opmerking(data).unwrap_or_default();
+                return (
+                    Status::Onbekend,
+                    format!("e-Boekhouden meldt geen enkele gemaakte factuur. {wat} {KIJK_EERST}"),
+                );
             }
             if !een(Afloop::Gelukt) {
                 return (
@@ -862,6 +893,9 @@ fn resultaatregels(data: &Value) -> Vec<String> {
         ("let_op", "Let op"),
     ];
     let mut uit = Vec::new();
+    if let Some(ids) = data.get("createdIds").and_then(Value::as_array) {
+        uit.push(format!("Gemaakte facturen: {}.", ids.len()));
+    }
     for deel in [Some(data), data.get("factuur"), data.get("offerte")]
         .into_iter()
         .flatten()
@@ -1322,12 +1356,14 @@ impl Lezer {
                         Vec::new(),
                     )
                     .await?;
-                regeltabel(&[(id, regels)])
+                regeltabel(&[(String::new(), regels)])
             }
             "aanmaning_versturen" if gegevens["facturen_als_bijlage"] == json!(true) => {
-                Ok(vec![let_op(
-                    "De facturen gaan mee zoals ze bij het versturen in e-Boekhouden staan. Wat erin staat, vergelijkt EB MCP hier niet.",
-                )])
+                // The open post names an invoice by its number only, so what is in the file cannot be compared.
+                Err(Halt::Error(
+                    "Een herinnering met de facturen als bijlage kan niet op een kaart: EB MCP kan niet laten zien wat er dan meegaat. Laat facturen_als_bijlage weg, en mail een factuur zo nodig met factuur_mailen."
+                        .into(),
+                ))
             }
             "afschrift_inlezen" => {
                 let mut lijst = vec![let_op(
@@ -1418,17 +1454,36 @@ impl Lezer {
         let mut alles = Vec::with_capacity(ids.len());
         for id in ids {
             let query = vec![("factid".to_owned(), id.to_string())];
-            alles.push((*id, self.fetch(run, "factuuritem/griditems", query).await?));
+            let regels = self.fetch(run, "factuuritem/griditems", query).await?;
+            alles.push((factuur_van(*id), regels));
         }
         regeltabel(&alles)
     }
 
     async fn importregels_tabel(&self, run: &Run) -> Result<Vec<Value>, Halt> {
-        let regels: Vec<Vec<String>> = self
-            .hele_lijst(run, "importregel/gridtable", 500)
-            .await?
+        // The list leaves out the btw, and whether a rule is on: each rule is read by itself.
+        const HOOGSTENS: usize = 40;
+        let lijst = self.hele_lijst(run, "importregel/gridtable", 500).await?;
+        if lijst.len() > HOOGSTENS {
+            return Err(Halt::Error(format!(
+                "Er zijn {} automatische importregels, en EB MCP kan er op één kaart hoogstens {HOOGSTENS} nakijken. Doe dit in e-Boekhouden zelf.",
+                lijst.len()
+            )));
+        }
+        let mut heel = Vec::with_capacity(lijst.len());
+        for rij in &lijst {
+            let id = gelijk(rij, "id")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| onleesbaar("importregel/gridtable"))?;
+            heel.push(
+                self.fetch(run, &format!("importregel/{id}"), Vec::new())
+                    .await?,
+            );
+        }
+        let regels: Vec<Vec<String>> = lijst
             .iter()
-            .map(|rij| {
+            .zip(&heel)
+            .map(|(rij, heel)| {
                 let cel = |naam: &str| gelijk(rij, naam).and_then(scalair).unwrap_or_default();
                 let bedrag = |naam: &str| {
                     gelijk(rij, naam)
@@ -1446,19 +1501,35 @@ impl Lezer {
                 if zoekt.is_empty() {
                     zoekt.push(format!("importregel {}", cel("id")));
                 }
+                let actief = match gelijk(heel, "actief") {
+                    Some(Value::Bool(aan)) => *aan,
+                    Some(waarde) => waarde.as_f64() != Some(0.0),
+                    None => true,
+                };
+                if !actief {
+                    zoekt.push("staat uit".to_owned());
+                }
+                let mut boekt = cel("tegenrekening");
+                let plaats = gelijk(heel, "kostenplaatsid").and_then(Value::as_u64);
+                if let Some(id) = plaats.filter(|id| *id > 0) {
+                    boekt.push_str(&format!(", kostenplaats {id}"));
+                }
                 vec![
                     kaart::cel(&zoekt.join(", ")),
                     kaart::cel(&cel("mutatiesoort")),
-                    kaart::cel(&cel("tegenrekening")),
+                    kaart::cel(&boekt),
+                    gelijk(heel, "mutatiebtwcode")
+                        .and_then(scalair)
+                        .unwrap_or_default(),
                 ]
             })
             .collect();
         if regels.is_empty() {
             return Ok(vec![let_op("Er zijn nu geen automatische importregels.")]);
         }
-        let totaal = samen(regels.len(), "importregels", 3);
+        let totaal = samen(regels.len(), "importregels", 4);
         Ok(kaart::tabellen(
-            &["Importregel zoekt op", "Boekt als", "Tegenrekening"],
+            &["Importregel zoekt op", "Boekt als", "Tegenrekening", "Btw"],
             regels,
             totaal,
         ))
@@ -1476,11 +1547,7 @@ impl Lezer {
         let rijen = self
             .hele_lijst(run, "abonnement/gridtable", MAX_ROWS)
             .await?;
-        let aantal: usize = built
-            .title
-            .split_whitespace()
-            .find_map(|woord| woord.parse().ok())
-            .unwrap_or(0);
+        let aantal = aantal_in(&built.title);
         let (y, m, d) = today();
         let vandaag = chrono::NaiveDate::from_ymd_opt(y, m, d);
         let tot = vandaag.and_then(|dag| match gegevens["venster"].as_str() {
@@ -1500,6 +1567,27 @@ impl Lezer {
                         .into(),
                 )
             })?;
+        // What each invoice will hold: two reads a subscription, and e-Boekhouden gets sixty a minute.
+        const HOOGSTENS: usize = 25;
+        if keuze.len() > HOOGSTENS {
+            return Err(Halt::Error(format!(
+                "Dit zijn {} abonnementen, en EB MCP kan er op één kaart hoogstens {HOOGSTENS} nakijken. Kies een korter venster, of doe dit in e-Boekhouden zelf.",
+                keuze.len()
+            )));
+        }
+        let mut inhoud = Vec::with_capacity(keuze.len());
+        for rij in &keuze {
+            let id = gelijk(rij, "id")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| onleesbaar("abonnement/gridtable"))?;
+            self.fetch(run, &format!("abonnement/{id}"), Vec::new())
+                .await?;
+            let query = vec![("factid".to_owned(), id.to_string())];
+            inhoud.push((
+                format!("Abonnement {}", woord(rij, &["nummer", "naam"])),
+                self.fetch(run, "factuuritem/griditems", query).await?,
+            ));
+        }
         let regels: Vec<Vec<String>> = keuze
             .iter()
             .map(|rij| {
@@ -1520,12 +1608,33 @@ impl Lezer {
             regels,
             totaal,
         ));
+        lijst.extend(regeltabel(&inhoud)?);
         Ok(lijst)
     }
 }
 
+/// The invoice by its number, as this call read it before.
+fn factuur_van(id: u64) -> String {
+    let path = format!("factuur/{id}");
+    let nummer = stand::nu()
+        .map(|stand| stand.lezingen())
+        .unwrap_or_default()
+        .iter()
+        .find(|l| l.path == path)
+        .and_then(|l| gelijk(&l.json, "nummer").and_then(scalair));
+    format!("Factuur {}", nummer.unwrap_or_else(|| format!("id {id}")))
+}
+
 fn let_op(tekst: &str) -> Value {
     json!({"soort": "let", "tekst": tekst})
+}
+
+/// "Facturen maken voor 3 abonnementen": 3.
+fn aantal_in(titel: &str) -> usize {
+    titel
+        .split_whitespace()
+        .find_map(|woord| woord.parse().ok())
+        .unwrap_or(0)
 }
 
 fn onleesbaar(path: &str) -> Halt {
@@ -1582,7 +1691,7 @@ fn welke_abonnementen<'a>(
 }
 
 /// The lines of invoices or quotes in one table. The account of a line is named when the change read the accounts.
-fn regeltabel(alles: &[(u64, Value)]) -> Result<Vec<Value>, Halt> {
+fn regeltabel(alles: &[(String, Value)]) -> Result<Vec<Value>, Halt> {
     let rekeningen: HashMap<u64, String> = stand::nu()
         .map(|stand| stand.lezingen())
         .unwrap_or_default()
@@ -1599,7 +1708,7 @@ fn regeltabel(alles: &[(u64, Value)]) -> Result<Vec<Value>, Halt> {
         })
         .collect();
     let mut rijen = Vec::new();
-    for (nr, (_, regels)) in alles.iter().enumerate() {
+    for (van, regels) in alles {
         let regels = named_rows(regels.clone());
         let regels = regels
             .as_array()
@@ -1610,7 +1719,7 @@ fn regeltabel(alles: &[(u64, Value)]) -> Result<Vec<Value>, Halt> {
             let tekst = |naam: &str| gelijk(regel, naam).and_then(scalair);
             let mut wat = tekst("omschrijving").unwrap_or_default();
             if alles.len() > 1 {
-                wat = format!("Factuur {} van deze kaart: {wat}", nr + 1);
+                wat = format!("{van}: {wat}");
             }
             if let Some(korting) = getal("korting").filter(|k| *k != 0.0) {
                 let perc = gelijk(regel, "kortingisperc").and_then(Value::as_bool) == Some(true);

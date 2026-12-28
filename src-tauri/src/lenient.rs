@@ -64,8 +64,19 @@ fn unknown_in(value: &Value, schema: &Value, root: &JsonObject, depth: u8) -> Op
     let schema = resolved(schema, root)?;
     for key in ["anyOf", "oneOf"] {
         if let Some(Value::Array(choices)) = schema.get(key) {
+            // Only a choice that takes a value of this kind says anything about its fields.
+            let takes = |choice: &Value| {
+                let choice = resolved(choice, root);
+                let has = |key: &str| choice.as_ref().is_some_and(|c| c.get(key).is_some());
+                match value {
+                    Value::Object(_) => has("properties") || has("anyOf") || has("oneOf"),
+                    Value::Array(_) => has("items") || has("anyOf") || has("oneOf"),
+                    _ => false,
+                }
+            };
             let mut found = choices
                 .iter()
+                .filter(|choice| takes(choice))
                 .map(|choice| unknown_in(value, choice, root, depth + 1));
             // Known when one of the choices knows all of it.
             let first = found.next()?;
@@ -183,6 +194,34 @@ fn resolved<'a>(schema: &'a Value, root: &'a JsonObject) -> Option<&'a Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unknown_field_is_found_at_any_depth() {
+        let schema = json!({
+            "properties": {
+                "regels": {"type": ["array", "null"], "items": {"$ref": "#/$defs/Regel"}},
+                "extra": {"anyOf": [{"$ref": "#/$defs/Regel"}, {"type": "null"}]}
+            },
+            "$defs": {"Regel": {"type": "object", "properties": {"bedrag": {"type": "number"}}}}
+        });
+        let vreemd = |arguments: Value| {
+            unknown_field(arguments.as_object().unwrap(), schema.as_object().unwrap())
+        };
+        assert_eq!(
+            vreemd(json!({"regels": [{"bedrag": 1}], "extra": {"bedrag": 2}})),
+            None
+        );
+        assert_eq!(vreemd(json!({"extra": null, "regels": null})), None);
+        assert_eq!(vreemd(json!({"weg": 1})).as_deref(), Some("weg"));
+        assert_eq!(
+            vreemd(json!({"regels": [{"bedrag": 1}, {"bedarg": 1}]})).as_deref(),
+            Some("bedarg")
+        );
+        assert_eq!(
+            vreemd(json!({"extra": {"bedarg": 1}})).as_deref(),
+            Some("bedarg")
+        );
+    }
     use serde_json::json;
 
     fn object(value: Value) -> JsonObject {

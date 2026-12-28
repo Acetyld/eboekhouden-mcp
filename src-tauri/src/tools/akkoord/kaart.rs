@@ -157,7 +157,7 @@ pub fn maak(invoer: Invoer<'_>) -> Result<Kaart, String> {
         .iter()
         .find(|l| l.label.trim() == "Aan")
         .map(|l| schoon(&l.value))
-        .filter(|aan| !titel.contains(aan.as_str()));
+        .filter(|aan| !aan.is_empty());
     // What does not fit falls off the subject, never off the address.
     let naar = |wat: &str, woord: &str, aan: &str| {
         let aan = format!("{woord}{aan}");
@@ -167,6 +167,10 @@ pub fn maak(invoer: Invoer<'_>) -> Result<Kaart, String> {
         }
     };
     let kort = match aan {
+        Some(aan) if titel.contains(aan.as_str()) => match titel.split_once(aan.as_str()) {
+            Some((wat, _)) if lengte(&titel) > MAX_KORT => naar(wat.trim_end(), " ", &aan),
+            _ => titel.clone(),
+        },
         // "Factuur F00012 via Peppol versturen naar Studio Noord": the address says more than the name.
         Some(aan) if titel.contains(" naar ") => {
             let wat = titel.split(" naar ").next().unwrap_or_default();
@@ -765,6 +769,16 @@ mod tests {
         let post = maak(invoer(&mail)).unwrap();
         assert!(lengte(&post.titel) <= 120 && lengte(&post.kort) <= 90);
         assert!(post.kort.ends_with(" naar echt.adres@klant.example"));
+        let lang = Built {
+            body: Value::Null,
+            title: format!(
+                "Offerte {} mailen naar echt.adres@klant.example",
+                "9".repeat(80)
+            ),
+            lines: vec![line("Aan", "echt.adres@klant.example")],
+        };
+        let post = maak(invoer(&lang)).unwrap();
+        assert!(lengte(&post.kort) <= 90 && post.kort.ends_with(" echt.adres@klant.example"));
         // The whole title and every line are there, over blocks of 60.
         assert_eq!(kaart.delen[1]["items"][0][1].as_str().unwrap().len(), 300);
         let velden: usize = kaart.delen[1..]

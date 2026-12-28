@@ -169,9 +169,14 @@ impl Lezer {
     /// Whether the signed-in user is an accountant, from `POST auth`: the check e-Boekhouden's own app makes at
     /// startup. It changes nothing.
     pub(super) async fn accountant_flag(&self, run: &Run) -> Result<Value, String> {
-        self.state
+        let flag = self
+            .state
             .api_accountant_flag(run.account.id, Some(run.id), &run.client)
-            .await
+            .await;
+        if let (Err(_), Some(stand)) = (&flag, stand::nu()) {
+            stand.mislukte_lezing(0);
+        }
+        flag
     }
 
     /// Whether the classic site still knows this session, with the page the browser itself loads to keep
@@ -187,8 +192,13 @@ impl Lezer {
                 &run.client,
             )
             .await;
-        page.as_ref()
-            .is_some_and(|p| (200..300).contains(&call.status) && !p.asks_login())
+        let leeft = page
+            .as_ref()
+            .is_some_and(|p| (200..300).contains(&call.status) && !p.asks_login());
+        if let (false, Some(stand)) = (leeft, stand::nu()) {
+            stand.mislukte_lezing(0);
+        }
+        leeft
     }
 
     /// Opens an editor session for a sjabloon: the hash it gets, for reading its layout.
