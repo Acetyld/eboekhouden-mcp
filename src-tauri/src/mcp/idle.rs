@@ -114,7 +114,7 @@ pub(super) async fn count(
         // What rmcp answers on a session it does not know: the client starts a new one.
         return (StatusCode::NOT_FOUND, "Not Found: Session not found").into_response();
     };
-    // rmcp gives what is in the request to the call, which keeps it until it is done.
+    // rmcp gives what is in the request to the call, and `call_tool` (tools.rs) keeps it until the tool is done.
     let in_use = Arc::new(in_use);
     request.extensions_mut().insert(in_use.clone());
     let response = next.run(request).await;

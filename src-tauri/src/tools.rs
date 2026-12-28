@@ -7481,6 +7481,9 @@ impl ServerHandler for EbMcp {
         mut request: rmcp::model::CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<rmcp::model::CallToolResponse, McpError> {
+        // The request's hold on its session (mcp/idle.rs) is in here. A tool that does not ask for the context, or
+        // that hands it on, would let go of it while it still runs.
+        let _in_use = context.extensions.clone();
         if let Some(arguments) = request.arguments.as_mut()
             && let Some(route) = self.tool_router.map.get(request.name.as_ref())
         {

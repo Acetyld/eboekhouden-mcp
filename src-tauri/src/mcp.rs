@@ -1019,18 +1019,36 @@ mod tests {
         };
 
         // A booking that waits for approval, and the call that gives it.
+        let booking = serde_json::json!({
+            "soort": "geld_uitgegeven", "datum": "2026-11-06", "rekening": "1010", "omschrijving": "Parkeergarage",
+            "regels": [{"tegenrekening": "4550", "bedrag": 2}], "bankregel_id": 465233844u64
+        });
         let propose = async |session: &str| {
-            let booking = serde_json::json!({
-                "soort": "geld_uitgegeven", "datum": "2026-11-06", "rekening": "1010", "omschrijving": "Parkeergarage",
-                "regels": [{"tegenrekening": "4550", "bedrag": 2}], "bankregel_id": 465233844u64
-            });
-            let (is_error, text) = call(session, "mutatie_toevoegen", booking).await;
+            let (is_error, text) = call(session, "mutatie_toevoegen", booking.clone()).await;
             assert!(!is_error, "{text}");
             let waiting: serde_json::Value = serde_json::from_str(&text).unwrap();
             serde_json::json!({"voorstel_id": waiting_id(&text), "administratie": waiting["account"], "wijziging": waiting["titel"], "details": waiting["details"]})
         };
 
-        let all = futures_util::future::join4(
+        // A call that books, by a client that goes away during it.
+        let walk_away = async |session: &str, name: &str, arguments: serde_json::Value| {
+            let gone = request(reqwest::Method::POST, Some(session))
+                .json(&serde_json::json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": name, "arguments": arguments}}))
+                .timeout(IDLE / 5)
+                .send()
+                .await;
+            let cut_off = match gone {
+                Ok(answer) => answer.text().await.is_err(),
+                Err(e) => e.is_timeout(),
+            };
+            assert!(cut_off, "{name}: the client goes away during the call");
+            tokio::time::sleep(IDLE * 8 / 5).await;
+            assert_eq!(list(session).await, 200, "{name}: the call still runs");
+            tokio::time::sleep(LONGER + IDLE).await;
+            assert_eq!(list(session).await, 404, "{name}: the call is done");
+        };
+
+        let all = futures_util::future::join5(
             async {
                 let session = open().await;
                 let yes = propose(&session).await;
@@ -1047,20 +1065,14 @@ mod tests {
             async {
                 let session = open().await;
                 let yes = propose(&session).await;
-                let gone = request(reqwest::Method::POST, Some(&session))
-                    .json(&serde_json::json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "akkoord_geven", "arguments": yes}}))
-                    .timeout(IDLE / 5)
-                    .send()
-                    .await;
-                let cut_off = match gone {
-                    Ok(answer) => answer.text().await.is_err(),
-                    Err(e) => e.is_timeout(),
-                };
-                assert!(cut_off, "the client goes away during the call");
-                tokio::time::sleep(IDLE * 8 / 5).await;
-                assert_eq!(list(&session).await, 200, "the call still runs");
-                tokio::time::sleep(LONGER + IDLE).await;
-                assert_eq!(list(&session).await, 404, "the call is done");
+                walk_away(&session, "akkoord_geven", yes).await;
+            },
+            async {
+                // This one hands its context on before it books.
+                let session = open().await;
+                let change =
+                    serde_json::json!({"actie": "mutatie_toevoegen", "gegevens": booking.clone()});
+                walk_away(&session, "uitvoeren", change).await;
             },
             async {
                 let session = open().await;
@@ -1087,7 +1099,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(60), all)
             .await
             .expect("the server answers");
-        assert_eq!(seen.lock().unwrap().len(), 2, "each booking went out once");
+        assert_eq!(seen.lock().unwrap().len(), 3, "each booking went out once");
     }
 
     /// `inloggen` starts the sign-in the app's own button starts, waits for its end and tells how it went.
