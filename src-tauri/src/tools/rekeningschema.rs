@@ -151,7 +151,7 @@ const KOSTENPLAATSEN_AAN: &str = "setting/administratie.use-kostenplaatsen";
 /// The setting the grootboekrekening form reads to send a rekening's RGS code (`administratieUseRgs`).
 const RGS: &str = "setting/administratie.use-rgs";
 
-impl EbMcp {
+impl Lezer {
     /// Every grootboekrekening of the administration, inactive ones included.
     async fn alle_rekeningen(&self, run: &Run) -> Result<Vec<GridRekening>, String> {
         let all = vec![
@@ -404,18 +404,29 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Grootboekrekening toegevoegd; data.id is het id",
-            move |this, run, args| async move {
-                let rekeningen = this.alle_rekeningen(&run).await?;
-                let categorieen = this.categorieen(&run, false).await?;
-                let groepen = this.groepen(&run).await?;
-                let built =
-                    build::grootboekrekening_nieuw(&args, &rekeningen, &categorieen, &groepen)?;
-                this.approve(&run, TOOL, &built, false).await?;
+            Self::plan_grootboekrekening_toevoegen,
+        )
+        .await
+    }
+
+    /// What `grootboekrekening_toevoegen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_grootboekrekening_toevoegen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: GrootboekrekeningToevoegenArgs,
+    ) -> Result<Plan, Halt> {
+        let rekeningen = this.alle_rekeningen(&run).await?;
+        let categorieen = this.categorieen(&run, false).await?;
+        let groepen = this.groepen(&run).await?;
+        let built = build::grootboekrekening_nieuw(&args, &rekeningen, &categorieen, &groepen)?;
+        Ok(Plan::new(
+            built,
+            false,
+            move |this, run, built| async move {
                 this.change_done(&run, "POST", "grootboekrekening", Some(&built.body))
                     .await
             },
-        )
-        .await
+        ))
     }
 
     #[tool(
@@ -440,30 +451,42 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Grootboekrekening gewijzigd",
-            move |this, run, args| async move {
-                let rekeningen = this.alle_rekeningen(&run).await?;
-                let id = build::which_rekening(&rekeningen, args.id, args.code.as_deref())?;
-                let now = this
-                    .fetch(&run, &format!("grootboekrekening/{id}"), Vec::new())
-                    .await?;
-                let categorieen = this.categorieen(&run, true).await?;
-                let groepen = this.groepen(&run).await?;
-                let rgs = this.rgs(&run).await?;
-                let (built, serious) = build::grootboekrekening_gewijzigd(
-                    &args,
-                    id,
-                    &now,
-                    &rekeningen,
-                    &categorieen,
-                    &groepen,
-                    rgs,
-                )?;
-                this.approve(&run, TOOL, &built, serious).await?;
+            Self::plan_grootboekrekening_wijzigen,
+        )
+        .await
+    }
+
+    /// What `grootboekrekening_wijzigen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_grootboekrekening_wijzigen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: GrootboekrekeningWijzigenArgs,
+    ) -> Result<Plan, Halt> {
+        let rekeningen = this.alle_rekeningen(&run).await?;
+        let id = build::which_rekening(&rekeningen, args.id, args.code.as_deref())?;
+        let now = this
+            .fetch(&run, &format!("grootboekrekening/{id}"), Vec::new())
+            .await?;
+        let categorieen = this.categorieen(&run, true).await?;
+        let groepen = this.groepen(&run).await?;
+        let rgs = this.rgs(&run).await?;
+        let (built, serious) = build::grootboekrekening_gewijzigd(
+            &args,
+            id,
+            &now,
+            &rekeningen,
+            &categorieen,
+            &groepen,
+            rgs,
+        )?;
+        Ok(Plan::new(
+            built,
+            serious,
+            move |this, run, built| async move {
                 this.change_done(&run, "PUT", "grootboekrekening", Some(&built.body))
                     .await
             },
-        )
-        .await
+        ))
     }
 
     #[tool(
@@ -488,20 +511,32 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Grootboekrekening verwijderd",
-            move |this, run, args| async move {
-                let rekeningen = this.alle_rekeningen(&run).await?;
-                let id = build::which_rekening(&rekeningen, args.id, args.code.as_deref())?;
-                let now = this
-                    .fetch(&run, &format!("grootboekrekening/{id}"), Vec::new())
-                    .await?;
-                let categorieen = this.categorieen(&run, true).await?;
-                let built = build::grootboekrekening_weg(&now, &categorieen);
-                this.approve(&run, TOOL, &built, true).await?;
+            Self::plan_grootboekrekening_verwijderen,
+        )
+        .await
+    }
+
+    /// What `grootboekrekening_verwijderen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_grootboekrekening_verwijderen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: GrootboekrekeningArgs,
+    ) -> Result<Plan, Halt> {
+        let rekeningen = this.alle_rekeningen(&run).await?;
+        let id = build::which_rekening(&rekeningen, args.id, args.code.as_deref())?;
+        let now = this
+            .fetch(&run, &format!("grootboekrekening/{id}"), Vec::new())
+            .await?;
+        let categorieen = this.categorieen(&run, true).await?;
+        let built = build::grootboekrekening_weg(&now, &categorieen);
+        Ok(Plan::new(
+            built,
+            true,
+            move |this, run, _built| async move {
                 this.change_done(&run, "DELETE", &format!("grootboekrekening/{id}"), None)
                     .await
             },
-        )
-        .await
+        ))
     }
 
     // ------------------------------------------------------------ rekeninggroepen
@@ -528,15 +563,27 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Rekeninggroep toegevoegd; data.id is het id",
-            move |this, run, args| async move {
-                let groepen = this.groepen(&run).await?;
-                let built = build::rekeninggroep_nieuw(&args, &groepen)?;
-                this.approve(&run, TOOL, &built, false).await?;
+            Self::plan_rekeninggroep_toevoegen,
+        )
+        .await
+    }
+
+    /// What `rekeninggroep_toevoegen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_rekeninggroep_toevoegen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: RekeninggroepToevoegenArgs,
+    ) -> Result<Plan, Halt> {
+        let groepen = this.groepen(&run).await?;
+        let built = build::rekeninggroep_nieuw(&args, &groepen)?;
+        Ok(Plan::new(
+            built,
+            false,
+            move |this, run, built| async move {
                 this.change_done(&run, "POST", "rekeninggroep", Some(&built.body))
                     .await
             },
-        )
-        .await
+        ))
     }
 
     #[tool(
@@ -561,21 +608,32 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Rekeninggroep gewijzigd",
-            move |this, run, args| async move {
-                let groepen = this.groepen(&run).await?;
-                build::groep_bekend(&groepen, args.id)?;
-                let now = this
-                    .fetch(&run, &format!("rekeninggroep/{}", args.id), Vec::new())
-                    .await?;
-                let rekeningen = this.alle_rekeningen(&run).await?;
-                let (built, serious) =
-                    build::rekeninggroep_gewijzigd(&args, &now, &groepen, &rekeningen)?;
-                this.approve(&run, TOOL, &built, serious).await?;
+            Self::plan_rekeninggroep_wijzigen,
+        )
+        .await
+    }
+
+    /// What `rekeninggroep_wijzigen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_rekeninggroep_wijzigen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: RekeninggroepWijzigenArgs,
+    ) -> Result<Plan, Halt> {
+        let groepen = this.groepen(&run).await?;
+        build::groep_bekend(&groepen, args.id)?;
+        let now = this
+            .fetch(&run, &format!("rekeninggroep/{}", args.id), Vec::new())
+            .await?;
+        let rekeningen = this.alle_rekeningen(&run).await?;
+        let (built, serious) = build::rekeninggroep_gewijzigd(&args, &now, &groepen, &rekeningen)?;
+        Ok(Plan::new(
+            built,
+            serious,
+            move |this, run, built| async move {
                 this.change_done(&run, "PUT", "rekeninggroep", Some(&built.body))
                     .await
             },
-        )
-        .await
+        ))
     }
 
     #[tool(
@@ -600,20 +658,32 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Rekeninggroep verwijderd",
-            move |this, run, args| async move {
-                let groepen = this.groepen(&run).await?;
-                build::groep_bekend(&groepen, args.id)?;
-                let now = this
-                    .fetch(&run, &format!("rekeninggroep/{}", args.id), Vec::new())
-                    .await?;
-                let rekeningen = this.alle_rekeningen(&run).await?;
-                let built = build::rekeninggroep_weg(args.id, &now, &rekeningen)?;
-                this.approve(&run, TOOL, &built, true).await?;
+            Self::plan_rekeninggroep_verwijderen,
+        )
+        .await
+    }
+
+    /// What `rekeninggroep_verwijderen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_rekeninggroep_verwijderen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: IdArgs,
+    ) -> Result<Plan, Halt> {
+        let groepen = this.groepen(&run).await?;
+        build::groep_bekend(&groepen, args.id)?;
+        let now = this
+            .fetch(&run, &format!("rekeninggroep/{}", args.id), Vec::new())
+            .await?;
+        let rekeningen = this.alle_rekeningen(&run).await?;
+        let built = build::rekeninggroep_weg(args.id, &now, &rekeningen)?;
+        Ok(Plan::new(
+            built,
+            true,
+            move |this, run, _built| async move {
                 this.change_done(&run, "DELETE", &format!("rekeninggroep/{}", args.id), None)
                     .await
             },
-        )
-        .await
+        ))
     }
 
     // ------------------------------------------------------------ kostenplaatsen
@@ -640,15 +710,27 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Kostenplaats toegevoegd; data.id is het id",
-            move |this, run, args| async move {
-                let lijst = this.kostenplaats_lijst(&run).await?;
-                let built = build::kostenplaats_nieuw(&args, &lijst)?;
-                this.approve(&run, TOOL, &built, false).await?;
+            Self::plan_kostenplaats_toevoegen,
+        )
+        .await
+    }
+
+    /// What `kostenplaats_toevoegen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_kostenplaats_toevoegen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: KostenplaatsToevoegenArgs,
+    ) -> Result<Plan, Halt> {
+        let lijst = this.kostenplaats_lijst(&run).await?;
+        let built = build::kostenplaats_nieuw(&args, &lijst)?;
+        Ok(Plan::new(
+            built,
+            false,
+            move |this, run, built| async move {
                 this.change_done(&run, "POST", "kostenplaats", Some(&built.body))
                     .await
             },
-        )
-        .await
+        ))
     }
 
     #[tool(
@@ -673,15 +755,27 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Kostenplaats gewijzigd",
-            move |this, run, args| async move {
-                let lijst = this.kostenplaats_lijst(&run).await?;
-                let built = build::kostenplaats_gewijzigd(&args, &lijst)?;
-                this.approve(&run, TOOL, &built, false).await?;
+            Self::plan_kostenplaats_wijzigen,
+        )
+        .await
+    }
+
+    /// What `kostenplaats_wijzigen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_kostenplaats_wijzigen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: KostenplaatsWijzigenArgs,
+    ) -> Result<Plan, Halt> {
+        let lijst = this.kostenplaats_lijst(&run).await?;
+        let built = build::kostenplaats_gewijzigd(&args, &lijst)?;
+        Ok(Plan::new(
+            built,
+            false,
+            move |this, run, built| async move {
                 this.change_done(&run, "PUT", "kostenplaats", Some(&built.body))
                     .await
             },
-        )
-        .await
+        ))
     }
 
     #[tool(
@@ -706,14 +800,26 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Kostenplaats verwijderd",
-            move |this, run, args| async move {
-                let lijst = this.kostenplaats_lijst(&run).await?;
-                let built = build::kostenplaats_weg(args.id, &lijst)?;
-                this.approve(&run, TOOL, &built, true).await?;
+            Self::plan_kostenplaats_verwijderen,
+        )
+        .await
+    }
+
+    /// What `kostenplaats_verwijderen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_kostenplaats_verwijderen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: IdArgs,
+    ) -> Result<Plan, Halt> {
+        let lijst = this.kostenplaats_lijst(&run).await?;
+        let built = build::kostenplaats_weg(args.id, &lijst)?;
+        Ok(Plan::new(
+            built,
+            true,
+            move |this, run, _built| async move {
                 this.change_done(&run, "DELETE", &format!("kostenplaats/{}", args.id), None)
                     .await
             },
-        )
-        .await
+        ))
     }
 }

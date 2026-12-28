@@ -108,6 +108,10 @@ pub struct AppState {
     /// user unlocks it with Face ID for a few hours); off by default, see `cannot_approve`. EB MCP still cannot
     /// check the yes itself: the AI client passes it on.
     chat_approval_danger: AtomicBool,
+    /// The approval service `akkoord` may prepare and carry out changes here (`AKKOORD_SLEUTEL`). Set once.
+    akkoord: OnceLock<Arc<crate::tools::Akkoord>>,
+    /// `AKKOORD_ALLEEN`: a change that asks approval goes through `akkoord` only.
+    akkoord_alleen: AtomicBool,
     /// When EB MCP last signed an account in again by itself after its session expired (`revive`).
     revived: Mutex<HashMap<Uuid, Instant>>,
 }
@@ -145,6 +149,8 @@ impl AppState {
             chat_approval: AtomicBool::new(false),
             headless: AtomicBool::new(false),
             chat_approval_danger: AtomicBool::new(false),
+            akkoord: OnceLock::new(),
+            akkoord_alleen: AtomicBool::new(false),
             revived: Mutex::default(),
         }
     }
@@ -169,6 +175,26 @@ impl AppState {
         self.chat_approval_danger.store(on, Ordering::Relaxed);
     }
 
+    /// The approval service `akkoord`, when this server has its key.
+    pub fn akkoord(&self) -> Option<&Arc<crate::tools::Akkoord>> {
+        self.akkoord.get()
+    }
+
+    /// Lets `akkoord` in; set once at the start, before the server takes calls.
+    pub fn set_akkoord(&self, akkoord: crate::tools::Akkoord) {
+        let _ = self.akkoord.set(Arc::new(akkoord));
+    }
+
+    /// Whether every other way to approve a change is closed (`AKKOORD_ALLEEN`).
+    pub fn akkoord_alleen(&self) -> bool {
+        self.akkoord_alleen.load(Ordering::Relaxed)
+    }
+
+    /// Closes every other way to approve a change; set once at the start.
+    pub fn set_akkoord_alleen(&self, on: bool) {
+        self.akkoord_alleen.store(on, Ordering::Relaxed);
+    }
+
     /// Whether EB MCP runs without a window (`eb-mcp-server`).
     pub fn headless(&self) -> bool {
         self.headless.load(Ordering::Relaxed)
@@ -183,7 +209,13 @@ impl AppState {
     /// the chat approves adding and changing only (`danger`: deleting, sending, far-reaching), and only when
     /// Akkoord in de chat is on. A yes in the chat is words the AI client passes on, which a server cannot
     /// check; that is too little for a change that cannot be taken back.
+    ///
+    /// With `AKKOORD_ALLEEN` nobody approves here at all: the user does on the card of `akkoord`. What an account
+    /// allows without approval never comes here.
     pub fn cannot_approve(&self, danger: bool) -> Option<&'static str> {
+        if self.akkoord_alleen() {
+            return Some(crate::tools::ALLEEN_AKKOORD);
+        }
         if !self.headless() {
             return None;
         }

@@ -1474,6 +1474,19 @@ impl Harness {
 
     /// Calls a tool: whether it answered with an error, and its text.
     async fn call(&self, tool: &str, arguments: Value) -> (bool, String) {
+        let kaart = crate::tools::akkoord::tests::meekijken(&self.state, tool, &arguments, || {
+            self.seen.lock().unwrap().len()
+        })
+        .await;
+        let (is_error, text) = self.call_only(tool, arguments).await;
+        // What the tool puts in front of the user, `akkoord` can show; what it refuses, there is no card for.
+        if let Some(kaart) = kaart {
+            assert_eq!(kaart["ok"], !is_error, "{tool}: {kaart} against {text}");
+        }
+        (is_error, text)
+    }
+
+    async fn call_only(&self, tool: &str, arguments: Value) -> (bool, String) {
         let body = self
             .post(json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": tool, "arguments": arguments}}))
             .await

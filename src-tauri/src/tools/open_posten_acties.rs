@@ -263,7 +263,7 @@ fn page(offset: u32) -> Vec<(String, String)> {
 /// How many pages of a list a tool reads to find what it was asked for.
 const MAX_PAGES: u32 = 25;
 
-impl EbMcp {
+impl Lezer {
     /// Every row of a grid, page after page, up to `MAX_PAGES` pages.
     async fn opa_all_rows(
         &self,
@@ -333,10 +333,7 @@ impl EbMcp {
     /// Whether the signed-in user is an accountant, from `POST auth`: the check e-Boekhouden's own app makes at
     /// startup (`isAccountant`). It changes nothing.
     async fn opa_is_accountant(&self, run: &Run) -> Result<bool, String> {
-        let auth = self
-            .state
-            .api_accountant_flag(run.account.id, Some(run.id), &run.client)
-            .await?;
+        let auth = self.accountant_flag(run).await?;
         Ok(is_accountant(&auth))
     }
 
@@ -349,36 +346,102 @@ impl EbMcp {
             "Deze administratie is niet aan een accountant gekoppeld; berichten en controle-opdrachten gaan altijd naar de accountant.".to_owned()
         })
     }
+}
 
-    /// Marks messages in the inbox as read or moves them to the archive: e-Boekhouden's two bulk actions.
+impl EbMcp {
+    /// What `bericht_gelezen` and `bericht_archiveren` read and make of it: e-Boekhouden's two bulk actions on
+    /// the inbox. Nothing goes out: the change itself is `Plan::doen`.
     async fn opa_berichten(
-        &self,
-        context: RequestContext<RoleServer>,
-        tool: &'static str,
+        this: Lezer,
+        run: Arc<Run>,
         args: BerichtIdsArgs,
         actie: BerichtActie,
-        done: &'static str,
-    ) -> Result<CallToolResult, McpError> {
-        let account = args.account.clone();
-        self.write_tool(
-            &context,
-            tool,
-            account.as_deref(),
-            args,
-            done,
-            move |this, run, args| async move {
-                // The inbox is read from its list, which leaves the messages as they are.
-                let inbox = this
-                    .opa_all_rows(&run, "bericht/gridtable", &[("type", "1".to_owned())])
-                    .await?;
-                let built = berichten_actie(actie, &args.ids, &inbox)?;
-                this.approve(&run, tool, &built, false).await?;
+    ) -> Result<Plan, Halt> {
+        // The inbox is read from its list, which leaves the messages as they are.
+        let inbox = this
+            .opa_all_rows(&run, "bericht/gridtable", &[("type", "1".to_owned())])
+            .await?;
+        let built = berichten_actie(actie, &args.ids, &inbox)?;
+        Ok(Plan::new(
+            built,
+            false,
+            move |this, run, built| async move {
                 this.change(&run, "POST", actie.path(), Some(&built.body))
                     .await?;
                 Ok(json!({"berichten": args.ids}))
             },
-        )
-        .await
+        ))
+    }
+
+    pub(in crate::tools) async fn plan_bericht_gelezen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: BerichtIdsArgs,
+    ) -> Result<Plan, Halt> {
+        Self::opa_berichten(this, run, args, BerichtActie::Gelezen).await
+    }
+
+    pub(in crate::tools) async fn plan_bericht_archiveren(
+        this: Lezer,
+        run: Arc<Run>,
+        args: BerichtIdsArgs,
+    ) -> Result<Plan, Halt> {
+        Self::opa_berichten(this, run, args, BerichtActie::Archiveren).await
+    }
+}
+
+impl Lezer {
+    /// What `betaalbestand_maken` reads: the open posten asked for, the IBAN of each relatie and the own IBAN.
+    async fn opa_betaalbestand(
+        &self,
+        run: &Run,
+        args: &BetaalbestandMakenArgs,
+    ) -> Result<(Built, f64), Halt> {
+        let posten = self
+            .opa_open_posten(run, Kant::Crediteuren, &args.posten)
+            .await?;
+        let mut begunstigden = Vec::new();
+        for id in relatie_ids(posten.iter().map(|p| p.relatie_id)) {
+            let relatie = self
+                .fetch(run, &format!("relatie/{id}"), Vec::new())
+                .await?;
+            begunstigden.push(Begunstigde::from_relatie(id, &relatie));
+        }
+        let eigen = match args
+            .iban
+            .as_deref()
+            .map(str::trim)
+            .filter(|i| !i.is_empty())
+        {
+            Some(iban) => iban.to_owned(),
+            None => self
+                .fetch(run, "administratie/iban", Vec::new())
+                .await?
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+        };
+        let naar_bank = args.naar_bank.unwrap_or(false);
+        if naar_bank {
+            // The page that sends to the bank lives on the classic site and needs its session. Asked for before
+            // anything is made, with the page the browser itself loads to keep that session alive.
+            let alive = self.klassieke_sessie(run).await;
+            if !alive {
+                return Err(Halt::Error(format!(
+                    "EB MCP heeft voor {} geen werkende sessie op de oude site van e-Boekhouden, en die is nodig om naar de bank te sturen. Log het account opnieuw in (inloggen) en doe de aanroep dan opnieuw, of laat naar_bank weg om alleen het bestand te maken. Er is niets gemaakt",
+                    run.account.label
+                )));
+            }
+        }
+        let built = betaalbestand(
+            &posten,
+            &begunstigden,
+            &eigen,
+            args.groeperen.unwrap_or(false),
+            naar_bank,
+        )?;
+        let totaal = built::round2(posten.iter().map(|p| built::round2(p.open)).sum());
+        Ok((built, totaal))
     }
 }
 
@@ -401,12 +464,37 @@ impl EbMcp {
     ) -> Result<CallToolResult, McpError> {
         const TOOL: &str = "aanmaning_versturen";
         let account = args.account.clone();
-        self.write_tool(&context, TOOL, account.as_deref(), args, "Herinneringen aangeboden aan e-Boekhouden; data.uitkomst zegt wat er is verstuurd", move |this, run, args| async move {
-            let posten = this.opa_open_posten(&run, Kant::Debiteuren, &args.posten).await?;
-            // The templates the aanmaning form offers for e-mail; the first is its default.
-            let choices = rows(&this.fetch(&run, "aanmaansjabloon/soort/E", Vec::new()).await?);
-            let ids: Vec<u64> = choices.iter().filter_map(|r| field(r, "id").and_then(Value::as_u64)).collect();
-            let id = match args.sjabloon_id {
+        self.write_tool(
+            &context,
+            TOOL,
+            account.as_deref(),
+            args,
+            "Herinneringen aangeboden aan e-Boekhouden; data.uitkomst zegt wat er is verstuurd",
+            Self::plan_aanmaning_versturen,
+        )
+        .await
+    }
+
+    /// What `aanmaning_versturen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_aanmaning_versturen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: AanmaningVersturenArgs,
+    ) -> Result<Plan, Halt> {
+        let posten = this
+            .opa_open_posten(&run, Kant::Debiteuren, &args.posten)
+            .await?;
+        // The templates the aanmaning form offers for e-mail; the first is its default.
+        let choices = rows(
+            &this
+                .fetch(&run, "aanmaansjabloon/soort/E", Vec::new())
+                .await?,
+        );
+        let ids: Vec<u64> = choices
+            .iter()
+            .filter_map(|r| field(r, "id").and_then(Value::as_u64))
+            .collect();
+        let id = match args.sjabloon_id {
                 Some(id) if ids.contains(&id) => id,
                 Some(id) => {
                     return Err(Halt::Error(format!(
@@ -417,39 +505,47 @@ impl EbMcp {
                     Halt::Error("Deze administratie heeft geen aanmaansjabloon per e-mail; maak er een met sjabloon_toevoegen (soort aanmaan)".into())
                 })?,
             };
-            let found = this.fetch(&run, &format!("aanmaansjabloon/{id}"), Vec::new()).await?;
-            let sjabloon = Aanmaansjabloon {
-                id,
-                naam: text(&found, "naam"),
-                onderwerp: text(&found, "onderwerp"),
-                tekst: field(&found, "tekstEmail").and_then(Value::as_str).unwrap_or_default().to_owned(),
-            };
-            if sjabloon.onderwerp.is_empty() || sjabloon.tekst.trim().is_empty() {
-                return Err(Halt::Error(format!(
-                    "Aanmaansjabloon {} heeft geen onderwerp of tekst; vul die aan met sjabloon_wijzigen",
-                    sjabloon.naam
-                )));
-            }
-            let relaties = relatie_ids(posten.iter().map(|p| p.relatie_id));
-            let mut ontvangers = Vec::with_capacity(relaties.len());
-            for relatie_id in relaties {
-                let relatie = this.fetch(&run, &format!("relatie/{relatie_id}"), Vec::new()).await?;
-                ontvangers.push(Ontvanger::from_relatie(relatie_id, &relatie));
-            }
-            let built = aanmaning(
-                &posten,
-                &ontvangers,
-                &sjabloon,
-                args.kopie_naar.as_deref(),
-                args.facturen_als_bijlage.unwrap_or(false),
-            )?;
-            this.approve(&run, TOOL, &built, true).await?;
-            let sent = this.change(&run, "POST", "OpenPost/aanmaning", Some(&built.body)).await?;
+        let found = this
+            .fetch(&run, &format!("aanmaansjabloon/{id}"), Vec::new())
+            .await?;
+        let sjabloon = Aanmaansjabloon {
+            id,
+            naam: text(&found, "naam"),
+            onderwerp: text(&found, "onderwerp"),
+            tekst: field(&found, "tekstEmail")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+        };
+        if sjabloon.onderwerp.is_empty() || sjabloon.tekst.trim().is_empty() {
+            return Err(Halt::Error(format!(
+                "Aanmaansjabloon {} heeft geen onderwerp of tekst; vul die aan met sjabloon_wijzigen",
+                sjabloon.naam
+            )));
+        }
+        let relaties = relatie_ids(posten.iter().map(|p| p.relatie_id));
+        let mut ontvangers = Vec::with_capacity(relaties.len());
+        for relatie_id in relaties {
+            let relatie = this
+                .fetch(&run, &format!("relatie/{relatie_id}"), Vec::new())
+                .await?;
+            ontvangers.push(Ontvanger::from_relatie(relatie_id, &relatie));
+        }
+        let built = aanmaning(
+            &posten,
+            &ontvangers,
+            &sjabloon,
+            args.kopie_naar.as_deref(),
+            args.facturen_als_bijlage.unwrap_or(false),
+        )?;
+        Ok(Plan::new(built, true, move |this, run, built| async move {
+            let sent = this
+                .change(&run, "POST", "OpenPost/aanmaning", Some(&built.body))
+                .await?;
             // Only an answer that says so means nothing went out; anything else may have sent mail, and is
             // reported as unknown so nobody sends the same reminder twice.
             verzonden(&sent).map_err(Halt::Error)
-        })
-        .await
+        }))
     }
 
     #[tool(
@@ -503,31 +599,70 @@ impl EbMcp {
     ) -> Result<CallToolResult, McpError> {
         const TOOL: &str = "openpost_afboeken";
         let account = args.account.clone();
-        self.write_tool(&context, TOOL, account.as_deref(), args, "Open posten afgeboekt", move |this, run, args| async move {
-            let kant = if matches!(args.soort, Some(Soort::Crediteuren)) { Kant::Crediteuren } else { Kant::Debiteuren };
-            let datum = match args.datum.as_deref() {
-                Some(datum) => parse_date(datum)?,
-                None => today(),
-            };
-            let omschrijving = args.omschrijving.clone().unwrap_or_else(|| "Betalingsverschil".to_owned());
-            if args.bedrag.is_some() && args.posten.len() > 1 {
-                return Err(Halt::Error(
+        self.write_tool(
+            &context,
+            TOOL,
+            account.as_deref(),
+            args,
+            "Open posten afgeboekt",
+            Self::plan_openpost_afboeken,
+        )
+        .await
+    }
+
+    /// What `openpost_afboeken` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_openpost_afboeken(
+        this: Lezer,
+        run: Arc<Run>,
+        args: OpenpostAfboekenArgs,
+    ) -> Result<Plan, Halt> {
+        let kant = if matches!(args.soort, Some(Soort::Crediteuren)) {
+            Kant::Crediteuren
+        } else {
+            Kant::Debiteuren
+        };
+        let datum = match args.datum.as_deref() {
+            Some(datum) => parse_date(datum)?,
+            None => today(),
+        };
+        let omschrijving = args
+            .omschrijving
+            .clone()
+            .unwrap_or_else(|| "Betalingsverschil".to_owned());
+        if args.bedrag.is_some() && args.posten.len() > 1 {
+            return Err(Halt::Error(
                     "Een eigen bedrag kan alleen bij één open post; bij meer wordt van elke post het hele openstaande bedrag afgeboekt".into(),
                 ));
-            }
-            let posten = this.opa_open_posten(&run, kant, &args.posten).await?;
-            // The accounts the afboek form offers: active balance and result accounts.
-            let choices: Vec<Tegenrekening> = rows(&this.fetch(&run, "grootboekrekening/selectlist/actief/VWBAL", Vec::new()).await?)
-                .iter()
-                .filter_map(Tegenrekening::from_row)
-                .collect();
-            let tegenrekening = pick_tegenrekening(&choices, args.tegenrekening.as_deref())?;
-            let built = afboeken(kant, &posten, &tegenrekening, datum, &omschrijving, args.bedrag)?;
-            this.approve(&run, TOOL, &built, true).await?;
-            let answer = this.change(&run, "POST", "openpost/wegboeken", Some(&built.body)).await?;
+        }
+        let posten = this.opa_open_posten(&run, kant, &args.posten).await?;
+        // The accounts the afboek form offers: active balance and result accounts.
+        let choices: Vec<Tegenrekening> = rows(
+            &this
+                .fetch(
+                    &run,
+                    "grootboekrekening/selectlist/actief/VWBAL",
+                    Vec::new(),
+                )
+                .await?,
+        )
+        .iter()
+        .filter_map(Tegenrekening::from_row)
+        .collect();
+        let tegenrekening = pick_tegenrekening(&choices, args.tegenrekening.as_deref())?;
+        let built = afboeken(
+            kant,
+            &posten,
+            &tegenrekening,
+            datum,
+            &omschrijving,
+            args.bedrag,
+        )?;
+        Ok(Plan::new(built, true, move |this, run, built| async move {
+            let answer = this
+                .change(&run, "POST", "openpost/wegboeken", Some(&built.body))
+                .await?;
             afgeboekt(&answer).map_err(Halt::Error)
-        })
-        .await
+        }))
     }
 
     #[tool(
@@ -546,15 +681,28 @@ impl EbMcp {
     ) -> Result<CallToolResult, McpError> {
         const TOOL: &str = "openposten_verrekenen";
         let account = args.account.clone();
-        self.write_tool(&context, TOOL, account.as_deref(), args, "Open posten aangeboden om te verrekenen; data.uitkomst zegt of het is geboekt en data.mutaties geeft de mutatienummers", move |this, run, args| async move {
-            let kant = if matches!(args.soort, Some(Soort::Crediteuren)) { Kant::Crediteuren } else { Kant::Debiteuren };
-            // Checked before anything is read.
-            if args.posten.len() != 2 {
-                return Err(Halt::Error(TWEE_POSTEN.into()));
-            }
-            let posten = this.opa_open_posten(&run, kant, &args.posten).await?;
-            let built = verrekenen(kant, &posten, args.verschil_toestaan.unwrap_or(false))?;
-            this.approve(&run, TOOL, &built, true).await?;
+        self.write_tool(&context, TOOL, account.as_deref(), args, "Open posten aangeboden om te verrekenen; data.uitkomst zegt of het is geboekt en data.mutaties geeft de mutatienummers", Self::plan_openposten_verrekenen)
+        .await
+    }
+
+    /// What `openposten_verrekenen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_openposten_verrekenen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: OpenpostenVerrekenenArgs,
+    ) -> Result<Plan, Halt> {
+        let kant = if matches!(args.soort, Some(Soort::Crediteuren)) {
+            Kant::Crediteuren
+        } else {
+            Kant::Debiteuren
+        };
+        // Checked before anything is read.
+        if args.posten.len() != 2 {
+            return Err(Halt::Error(TWEE_POSTEN.into()));
+        }
+        let posten = this.opa_open_posten(&run, kant, &args.posten).await?;
+        let built = verrekenen(kant, &posten, args.verschil_toestaan.unwrap_or(false))?;
+        Ok(Plan::new(built, true, move |this, run, built| async move {
             // A payment or credit may have been booked on one of the two while the proposal waited.
             let nu = this
                 .opa_open_posten(&run, kant, &args.posten)
@@ -566,7 +714,10 @@ impl EbMcp {
                     "De open posten zijn veranderd terwijl het voorstel wachtte. Er is niets verrekend; bekijk open_posten en doe de aanroep opnieuw".into(),
                 ));
             }
-            let answer = match this.change(&run, "POST", "openpost/verrekenen", Some(&built.body)).await {
+            let answer = match this
+                .change(&run, "POST", "openpost/verrekenen", Some(&built.body))
+                .await
+            {
                 Ok(answer) => Ok(answer),
                 Err(Halt::Error(e) | Halt::Refused(e)) if built::zeker_niet_gedaan(&e) => {
                     return Err(Halt::Error(format!("{e}. Er is niets verrekend")));
@@ -586,73 +737,7 @@ impl EbMcp {
                 Ok(answer) => verrekend(&answer, &posten, open_na.as_deref()),
                 Err(error) => verrekening_onbekend(&error, &posten, open_na.as_deref()),
             })
-        })
-        .await
-    }
-
-    /// What `betaalbestand_maken` reads: the open posten asked for, the IBAN of each relatie and the own IBAN.
-    async fn opa_betaalbestand(
-        &self,
-        run: &Run,
-        args: &BetaalbestandMakenArgs,
-    ) -> Result<(Built, f64), Halt> {
-        let posten = self
-            .opa_open_posten(run, Kant::Crediteuren, &args.posten)
-            .await?;
-        let mut begunstigden = Vec::new();
-        for id in relatie_ids(posten.iter().map(|p| p.relatie_id)) {
-            let relatie = self
-                .fetch(run, &format!("relatie/{id}"), Vec::new())
-                .await?;
-            begunstigden.push(Begunstigde::from_relatie(id, &relatie));
-        }
-        let eigen = match args
-            .iban
-            .as_deref()
-            .map(str::trim)
-            .filter(|i| !i.is_empty())
-        {
-            Some(iban) => iban.to_owned(),
-            None => self
-                .fetch(run, "administratie/iban", Vec::new())
-                .await?
-                .as_str()
-                .unwrap_or_default()
-                .to_owned(),
-        };
-        let naar_bank = args.naar_bank.unwrap_or(false);
-        if naar_bank {
-            // The page that sends to the bank lives on the classic site and needs its session. Asked for before
-            // anything is made, with the page the browser itself loads to keep that session alive.
-            let (call, page) = self
-                .state
-                .api_classic(
-                    run.account.id,
-                    "updatesessie.asp",
-                    &[],
-                    Some(run.id),
-                    &run.client,
-                )
-                .await;
-            let alive = page
-                .as_ref()
-                .is_some_and(|p| (200..300).contains(&call.status) && !p.asks_login());
-            if !alive {
-                return Err(Halt::Error(format!(
-                    "EB MCP heeft voor {} geen werkende sessie op de oude site van e-Boekhouden, en die is nodig om naar de bank te sturen. Log het account opnieuw in (inloggen) en doe de aanroep dan opnieuw, of laat naar_bank weg om alleen het bestand te maken. Er is niets gemaakt",
-                    run.account.label
-                )));
-            }
-        }
-        let built = betaalbestand(
-            &posten,
-            &begunstigden,
-            &eigen,
-            args.groeperen.unwrap_or(false),
-            naar_bank,
-        )?;
-        let totaal = built::round2(posten.iter().map(|p| built::round2(p.open)).sum());
-        Ok((built, totaal))
+        }))
     }
 
     #[tool(
@@ -672,11 +757,27 @@ impl EbMcp {
     ) -> Result<CallToolResult, McpError> {
         const TOOL: &str = "betaalbestand_maken";
         let account = args.account.clone();
-        self.write_tool(&context, TOOL, account.as_deref(), args, "Betaalbestand gemaakt; data.pad is waar het staat", move |this, run, args| async move {
-            // The folder is checked before anything is asked, so a wrong one never costs a made file.
-            let dir = download_dir(args.map.as_deref())?;
-            let (built, totaal) = this.opa_betaalbestand(&run, &args).await?;
-            this.approve(&run, TOOL, &built, true).await?;
+        self.write_tool(
+            &context,
+            TOOL,
+            account.as_deref(),
+            args,
+            "Betaalbestand gemaakt; data.pad is waar het staat",
+            Self::plan_betaalbestand_maken,
+        )
+        .await
+    }
+
+    /// What `betaalbestand_maken` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_betaalbestand_maken(
+        this: Lezer,
+        run: Arc<Run>,
+        args: BetaalbestandMakenArgs,
+    ) -> Result<Plan, Halt> {
+        // The folder is checked before anything is asked, so a wrong one never costs a made file.
+        let dir = download_dir(args.map.as_deref())?;
+        let (built, totaal) = this.opa_betaalbestand(&run, &args).await?;
+        Ok(Plan::new(built, true, move |this, run, built| async move {
             // The approval may have waited: an amount, an IBAN or the own IBAN may have changed since, and the
             // user approved the payments as they were shown.
             let (nu, _) = this.opa_betaalbestand(&run, &args).await.map_err(|e| match e {
@@ -688,21 +789,36 @@ impl EbMcp {
                 ));
             }
             let query = vec![("isCreditFactuur".to_owned(), "false".to_owned())];
-            let onbekend = |why: &str| json!({
-                "uitkomst": "onbekend",
-                "voor_de_gebruiker": "Of het betaalbestand is gemaakt, is niet zeker. Kijk bij de open posten (te betalen) of er bij de facturen een betaalopdracht staat voordat je het opnieuw laat proberen.",
-                "let_op": format!("Of het betaalbestand is gemaakt, is niet zeker ({why}). Probeer het niet opnieuw voordat je met open_posten (soort crediteuren, kolom lastBeDatum) hebt gekeken of er bij deze facturen een betaalopdracht staat, en vertel de gebruiker dat de uitkomst onbekend is."),
-            });
-            let answer = match this.change_query(&run, "POST", "openpost/export/betaalbestand", &query, Some(&built.body)).await {
+            let onbekend = |why: &str| {
+                json!({
+                    "uitkomst": "onbekend",
+                    "voor_de_gebruiker": "Of het betaalbestand is gemaakt, is niet zeker. Kijk bij de open posten (te betalen) of er bij de facturen een betaalopdracht staat voordat je het opnieuw laat proberen.",
+                    "let_op": format!("Of het betaalbestand is gemaakt, is niet zeker ({why}). Probeer het niet opnieuw voordat je met open_posten (soort crediteuren, kolom lastBeDatum) hebt gekeken of er bij deze facturen een betaalopdracht staat, en vertel de gebruiker dat de uitkomst onbekend is."),
+                })
+            };
+            let answer = match this
+                .change_query(
+                    &run,
+                    "POST",
+                    "openpost/export/betaalbestand",
+                    &query,
+                    Some(&built.body),
+                )
+                .await
+            {
                 Ok(answer) => answer,
                 Err(Halt::Error(e) | Halt::Refused(e)) if built::zeker_niet_gedaan(&e) => {
-                    return Err(Halt::Error(format!("e-Boekhouden heeft het betaalbestand niet gemaakt: {e}")));
+                    return Err(Halt::Error(format!(
+                        "e-Boekhouden heeft het betaalbestand niet gemaakt: {e}"
+                    )));
                 }
                 Err(Halt::Error(e) | Halt::Refused(e)) => return Ok(onbekend(&e)),
             };
             let (file_id, aantal) = match betaalbestand_gemaakt(&answer) {
                 Ok(made) => made,
-                Err(e) if e == "onbekend" => return Ok(onbekend("e-Boekhouden gaf geen bestand terug")),
+                Err(e) if e == "onbekend" => {
+                    return Ok(onbekend("e-Boekhouden gaf geen bestand terug"));
+                }
                 Err(e) => return Err(Halt::Error(e)),
             };
             // From here the file exists at e-Boekhouden: whatever happens with the download, the change is done.
@@ -717,13 +833,22 @@ impl EbMcp {
                     args.posten.len()
                 ));
             }
-            if let Some(bank) = built::field(&answer, "bankKoppel").and_then(Value::as_str).filter(|b| !b.is_empty()) {
+            if let Some(bank) = built::field(&answer, "bankKoppel")
+                .and_then(Value::as_str)
+                .filter(|b| !b.is_empty())
+            {
                 done["bankkoppeling"] = json!(bank);
             }
             let manual = "Maak het bestand in e-Boekhouden niet opnieuw zonder te kijken: bij de facturen staat al een betaalopdracht (lastBeDatum in open_posten).";
             let (call, file) = this
                 .state
-                .api_download_query(run.account.id, "openpost/export/betaalbestand/download", &[("clId".to_owned(), file_id.to_string())], Some(run.id), &run.client)
+                .api_download_query(
+                    run.account.id,
+                    "openpost/export/betaalbestand/download",
+                    &[("clId".to_owned(), file_id.to_string())],
+                    Some(run.id),
+                    &run.client,
+                )
                 .await;
             match file {
                 Some((bytes, header_name)) if call.ok() && !bytes.is_empty() => {
@@ -734,17 +859,26 @@ impl EbMcp {
                         .unwrap_or_else(|| format!("betaalbestand-{}.xml", dashed(today())));
                     match write_new(&dir, &name, &bytes) {
                         Ok(target) => {
-                            done["bestand"] = json!(target.file_name().map(|n| n.to_string_lossy().into_owned()));
+                            done["bestand"] =
+                                json!(target.file_name().map(|n| n.to_string_lossy().into_owned()));
                             done["pad"] = json!(target.to_string_lossy());
                             done["bytes"] = json!(bytes.len());
                         }
-                        Err(e) => done["let_op"] = json!(format!("e-Boekhouden maakte het bestand, maar het is niet op te slaan in {}: {e}. {manual}", dir.display())),
+                        Err(e) => {
+                            done["let_op"] = json!(format!(
+                                "e-Boekhouden maakte het bestand, maar het is niet op te slaan in {}: {e}. {manual}",
+                                dir.display()
+                            ))
+                        }
                     }
                 }
-                _ => done["let_op"] = json!(format!(
-                    "e-Boekhouden maakte het bestand, maar EB MCP kon het niet ophalen ({}). {manual}",
-                    call.error.unwrap_or_else(|| format!("status {}", call.status))
-                )),
+                _ => {
+                    done["let_op"] = json!(format!(
+                        "e-Boekhouden maakte het bestand, maar EB MCP kon het niet ophalen ({}). {manual}",
+                        call.error
+                            .unwrap_or_else(|| format!("status {}", call.status))
+                    ))
+                }
             }
             if args.naar_bank.unwrap_or(false) {
                 done["naar_bank"] = match ing_verzending(&answer) {
@@ -756,7 +890,13 @@ impl EbMcp {
                         // One request, never a second: loading this page is the sending.
                         let (call, page) = this
                             .state
-                            .api_classic(run.account.id, built::ING_PAGINA, &query, Some(run.id), &run.client)
+                            .api_classic(
+                                run.account.id,
+                                built::ING_PAGINA,
+                                &query,
+                                Some(run.id),
+                                &run.client,
+                            )
                             .await;
                         naar_ing(
                             call.status,
@@ -768,8 +908,7 @@ impl EbMcp {
                 };
             }
             Ok(done)
-        })
-        .await
+        }))
     }
 
     #[tool(
@@ -834,12 +973,15 @@ impl EbMcp {
         Parameters(args): Parameters<BerichtIdsArgs>,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        self.opa_berichten(
-            context,
-            "bericht_gelezen",
+        const TOOL: &str = "bericht_gelezen";
+        let account = args.account.clone();
+        self.write_tool(
+            &context,
+            TOOL,
+            account.as_deref(),
             args,
-            BerichtActie::Gelezen,
             "Berichten gemarkeerd als gelezen",
+            Self::plan_bericht_gelezen,
         )
         .await
     }
@@ -858,12 +1000,15 @@ impl EbMcp {
         Parameters(args): Parameters<BerichtIdsArgs>,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        self.opa_berichten(
-            context,
-            "bericht_archiveren",
+        const TOOL: &str = "bericht_archiveren";
+        let account = args.account.clone();
+        self.write_tool(
+            &context,
+            TOOL,
+            account.as_deref(),
             args,
-            BerichtActie::Archiveren,
             "Berichten naar het archief verplaatst",
+            Self::plan_bericht_archiveren,
         )
         .await
     }
@@ -891,56 +1036,74 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Bericht verstuurd; data.id is het id",
-            move |this, run, args| async move {
-                if this.opa_is_accountant(&run).await? {
-                    return Err(Halt::Error(ACCOUNTANT_BERICHT.into()));
-                }
-                let given = args
-                    .onderwerp
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|o| !o.is_empty())
-                    .map(str::to_owned);
-                if given.is_none() && args.antwoord_op.is_none() {
-                    return Err(Halt::Error("Geef een onderwerp".into()));
-                }
-                let aan = this.opa_accountant(&run).await?;
-                let (onderwerp, original) = match args.antwoord_op {
-                    Some(id) => {
-                        let original = this
-                            .fetch(&run, &format!("bericht/{id}"), Vec::new())
-                            .await?;
-                        let subject = text(&original, "onderwerp");
-                        let mut about = format!(
-                            "bericht {id}: {}",
-                            if subject.is_empty() {
-                                "zonder onderwerp"
-                            } else {
-                                &subject
-                            }
-                        );
-                        let van = text(&original, "van");
-                        if !van.is_empty() {
-                            about.push_str(&format!(", van {van}"));
-                        }
-                        let datum = text(&original, "datum");
-                        if !datum.is_empty() {
-                            about.push_str(&format!(", {}", moment(&datum)));
-                        }
-                        (
-                            given.unwrap_or_else(|| antwoord_onderwerp(&subject)),
-                            Some(about),
-                        )
-                    }
-                    None => (given.unwrap_or_default(), None),
-                };
-                let built = built::bericht(&aan, &onderwerp, &args.bericht, original.as_deref())?;
-                this.approve(&run, TOOL, &built, true).await?;
-                this.change(&run, "POST", "bericht", Some(&built.body))
-                    .await
-            },
+            Self::plan_bericht_versturen,
         )
         .await
+    }
+
+    /// What `bericht_versturen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_bericht_versturen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: BerichtVersturenArgs,
+    ) -> Result<Plan, Halt> {
+        if this.opa_is_accountant(&run).await? {
+            return Err(Halt::Error(ACCOUNTANT_BERICHT.into()));
+        }
+        let given = args
+            .onderwerp
+            .as_deref()
+            .map(str::trim)
+            .filter(|o| !o.is_empty())
+            .map(str::to_owned);
+        if given.is_none() && args.antwoord_op.is_none() {
+            return Err(Halt::Error("Geef een onderwerp".into()));
+        }
+        let aan = this.opa_accountant(&run).await?;
+        let (onderwerp, original) = match args.antwoord_op {
+            Some(id) => {
+                let original = if stand::nu().is_some() {
+                    // Opening a message marks it as read, which a preview may not do: its row says enough.
+                    this.opa_all_rows(&run, "bericht/gridtable", &[("type", "1".to_owned())])
+                        .await?
+                        .into_iter()
+                        .find(|row| row.get("id").and_then(Value::as_u64) == Some(id))
+                        .ok_or_else(|| {
+                            Halt::Error(format!("Bericht {id} staat niet in het postvak"))
+                        })?
+                } else {
+                    this.fetch(&run, &format!("bericht/{id}"), Vec::new())
+                        .await?
+                };
+                let subject = text(&original, "onderwerp");
+                let mut about = format!(
+                    "bericht {id}: {}",
+                    if subject.is_empty() {
+                        "zonder onderwerp"
+                    } else {
+                        &subject
+                    }
+                );
+                let van = text(&original, "van");
+                if !van.is_empty() {
+                    about.push_str(&format!(", van {van}"));
+                }
+                let datum = text(&original, "datum");
+                if !datum.is_empty() {
+                    about.push_str(&format!(", {}", moment(&datum)));
+                }
+                (
+                    given.unwrap_or_else(|| antwoord_onderwerp(&subject)),
+                    Some(about),
+                )
+            }
+            None => (given.unwrap_or_default(), None),
+        };
+        let built = built::bericht(&aan, &onderwerp, &args.bericht, original.as_deref())?;
+        Ok(Plan::new(built, true, move |this, run, built| async move {
+            this.change(&run, "POST", "bericht", Some(&built.body))
+                .await
+        }))
     }
 
     #[tool(
@@ -1018,38 +1181,46 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Controle-opdracht verstuurd; data.id is het id",
-            move |this, run, args| async move {
-                let opmerking = args.opmerking.clone().unwrap_or_default();
-                let kwartaal = args.periode == ControlePeriode::Kwartaal;
-                // Checked before anything is read; the accountant's name is filled in below.
-                controle_aanvraag(
-                    "",
-                    kwartaal,
-                    args.jaar,
-                    args.maand,
-                    args.kwartaal,
-                    &opmerking,
-                    today(),
-                )?;
-                if this.opa_is_accountant(&run).await? {
-                    return Err(Halt::Error(ACCOUNTANT_CONTROLE.into()));
-                }
-                let aan = this.opa_accountant(&run).await?;
-                let built = controle_aanvraag(
-                    &aan,
-                    kwartaal,
-                    args.jaar,
-                    args.maand,
-                    args.kwartaal,
-                    &opmerking,
-                    today(),
-                )?;
-                this.approve(&run, TOOL, &built, true).await?;
-                this.change(&run, "POST", "controleopdracht", Some(&built.body))
-                    .await
-            },
+            Self::plan_controleopdracht_aanvragen,
         )
         .await
+    }
+
+    /// What `controleopdracht_aanvragen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_controleopdracht_aanvragen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: ControleopdrachtAanvragenArgs,
+    ) -> Result<Plan, Halt> {
+        let opmerking = args.opmerking.clone().unwrap_or_default();
+        let kwartaal = args.periode == ControlePeriode::Kwartaal;
+        // Checked before anything is read; the accountant's name is filled in below.
+        controle_aanvraag(
+            "",
+            kwartaal,
+            args.jaar,
+            args.maand,
+            args.kwartaal,
+            &opmerking,
+            today(),
+        )?;
+        if this.opa_is_accountant(&run).await? {
+            return Err(Halt::Error(ACCOUNTANT_CONTROLE.into()));
+        }
+        let aan = this.opa_accountant(&run).await?;
+        let built = controle_aanvraag(
+            &aan,
+            kwartaal,
+            args.jaar,
+            args.maand,
+            args.kwartaal,
+            &opmerking,
+            today(),
+        )?;
+        Ok(Plan::new(built, true, move |this, run, built| async move {
+            this.change(&run, "POST", "controleopdracht", Some(&built.body))
+                .await
+        }))
     }
 
     #[tool(
@@ -1075,25 +1246,33 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Controle-opdracht beoordeeld",
-            move |this, run, args| async move {
-                let opmerking = args.opmerking.clone().unwrap_or_default();
-                if !this.opa_is_accountant(&run).await? {
-                    return Err(Halt::Error(GEEN_ACCOUNTANT.into()));
-                }
-                let opdracht = this
-                    .fetch(&run, &format!("controleopdracht/{}", args.id), Vec::new())
-                    .await?;
-                let built = controle_beoordeling(args.id, &opdracht, args.goedkeuren, &opmerking)?;
-                this.approve(&run, TOOL, &built, true).await?;
-                this.change(
-                    &run,
-                    "PUT",
-                    "controleopdracht/accountant/opmerking",
-                    Some(&built.body),
-                )
-                .await
-            },
+            Self::plan_controleopdracht_beoordelen,
         )
         .await
+    }
+
+    /// What `controleopdracht_beoordelen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_controleopdracht_beoordelen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: ControleopdrachtBeoordelenArgs,
+    ) -> Result<Plan, Halt> {
+        let opmerking = args.opmerking.clone().unwrap_or_default();
+        if !this.opa_is_accountant(&run).await? {
+            return Err(Halt::Error(GEEN_ACCOUNTANT.into()));
+        }
+        let opdracht = this
+            .fetch(&run, &format!("controleopdracht/{}", args.id), Vec::new())
+            .await?;
+        let built = controle_beoordeling(args.id, &opdracht, args.goedkeuren, &opmerking)?;
+        Ok(Plan::new(built, true, move |this, run, built| async move {
+            this.change(
+                &run,
+                "PUT",
+                "controleopdracht/accountant/opmerking",
+                Some(&built.body),
+            )
+            .await
+        }))
     }
 }

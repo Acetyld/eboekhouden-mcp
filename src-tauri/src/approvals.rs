@@ -73,12 +73,41 @@ pub const LAPSED_NOBODY_WAITS: &str = "De taak die op dit antwoord wachtte besta
 pub struct Line {
     pub label: String,
     pub value: String,
+    /// What it is now, for the card of `akkoord` (tools/akkoord/kaart.rs), which shows old and new side by
+    /// side. Not in the window and not in the history.
+    #[serde(skip)]
+    pub oud: Option<String>,
+    /// The new value as the card shows it, when `value` tells it another way ("aantal 3 (was 2)").
+    #[serde(skip)]
+    pub nieuw: Option<String>,
 }
 
 pub fn line(label: &str, value: impl ToString) -> Line {
     Line {
         label: label.to_owned(),
         value: value.to_string(),
+        oud: None,
+        nieuw: None,
+    }
+}
+
+impl Line {
+    /// Says what the value is now.
+    pub fn was(mut self, oud: impl ToString) -> Self {
+        let oud = oud.to_string();
+        self.oud = Some(if oud.trim().is_empty() {
+            "(leeg)".to_owned()
+        } else {
+            oud
+        });
+        self
+    }
+
+    /// Says what the value is now and what it becomes, in the same words.
+    pub fn van_naar(self, oud: impl ToString, nieuw: impl ToString) -> Self {
+        let mut line = self.was(oud);
+        line.nieuw = Some(nieuw.to_string());
+        line
     }
 }
 
@@ -634,6 +663,25 @@ impl Approvals {
             let mut inner = self.lock();
             let mut detail = Self::new_detail(&mut inner, ask, technical, now, true);
             // Nothing waits, so nothing is previewed: the bytes are not kept.
+            if let Some(file) = detail.record.proposal.file.as_mut() {
+                file.sent = None;
+            }
+            let id = detail.record.proposal.id;
+            inner.push(detail);
+            id
+        };
+        self.changed();
+        id
+    }
+
+    /// Records a change that runs now because the user approved it somewhere else: on the card of `akkoord`,
+    /// whose proof was checked. `how` says so in the history. Its id.
+    pub fn record_approved(&self, ask: Ask, technical: Technical, how: String, now: u64) -> u64 {
+        let id = {
+            let mut inner = self.lock();
+            let mut detail = Self::new_detail(&mut inner, ask, technical, now, true);
+            detail.record.decision = Some(Decision::Approved);
+            detail.record.approved_in_chat = Some(how);
             if let Some(file) = detail.record.proposal.file.as_mut() {
                 file.sent = None;
             }

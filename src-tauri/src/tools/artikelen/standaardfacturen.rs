@@ -257,7 +257,7 @@ pub(super) fn standaardfactuur_gewijzigd(
     if let Some(new) = &args.naam {
         let new = required_text(new, "De naam", 40)?;
         if new != naam {
-            lines.push(line("Naam wordt", &new));
+            lines.push(line("Naam wordt", &new).was(&old_naam));
             naam = new;
             changed = true;
         }
@@ -320,7 +320,7 @@ pub(super) fn standaardfactuur_gewijzigd(
     })
 }
 
-impl EbMcp {
+impl Lezer {
     /// What a standaard factuur is checked against before it is saved (`SfKeuzes`).
     async fn artikelen_sf_keuzes(&self, run: &Run) -> Result<SfKeuzes, String> {
         let setting = self.fetch(run, "factuursetting", Vec::new()).await?;
@@ -411,15 +411,27 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Standaard factuur toegevoegd; data.id is het id",
-            move |this, run, args| async move {
-                let keuzes = this.artikelen_sf_keuzes(&run).await?;
-                let built = standaardfactuur_nieuw(&args, &keuzes)?;
-                this.approve(&run, TOOL, &built, false).await?;
+            Self::plan_standaardfactuur_toevoegen,
+        )
+        .await
+    }
+
+    /// What `standaardfactuur_toevoegen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_standaardfactuur_toevoegen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: StandaardfactuurToevoegenArgs,
+    ) -> Result<Plan, Halt> {
+        let keuzes = this.artikelen_sf_keuzes(&run).await?;
+        let built = standaardfactuur_nieuw(&args, &keuzes)?;
+        Ok(Plan::new(
+            built,
+            false,
+            move |this, run, built| async move {
                 this.change(&run, "POST", "standaardfactuur/model", Some(&built.body))
                     .await
             },
-        )
-        .await
+        ))
     }
 
     #[tool(
@@ -444,16 +456,28 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Standaard factuur gewijzigd",
-            move |this, run, args| async move {
-                let (now, items) = this.with_items(&run, "standaardfactuur", args.id).await?;
-                let keuzes = this.artikelen_sf_keuzes(&run).await?;
-                let built = standaardfactuur_gewijzigd(&args, &now, &items, &keuzes)?;
-                this.approve(&run, TOOL, &built, false).await?;
+            Self::plan_standaardfactuur_wijzigen,
+        )
+        .await
+    }
+
+    /// What `standaardfactuur_wijzigen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_standaardfactuur_wijzigen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: StandaardfactuurWijzigenArgs,
+    ) -> Result<Plan, Halt> {
+        let (now, items) = this.with_items(&run, "standaardfactuur", args.id).await?;
+        let keuzes = this.artikelen_sf_keuzes(&run).await?;
+        let built = standaardfactuur_gewijzigd(&args, &now, &items, &keuzes)?;
+        Ok(Plan::new(
+            built,
+            false,
+            move |this, run, built| async move {
                 this.change_done(&run, "PUT", "standaardfactuur/model", Some(&built.body))
                     .await
             },
-        )
-        .await
+        ))
     }
 
     #[tool(
@@ -478,22 +502,35 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Standaard factuur verwijderd",
-            move |this, run, args| async move {
-                let (now, items) = this.with_items(&run, "standaardfactuur", args.id).await?;
-                let naam = text_of(&now, "nummer");
-                let built = Built {
-                    body: Value::Null,
-                    title: format!("Standaard factuur {naam} verwijderen"),
-                    lines: vec![
-                        line("Standaard factuur", &naam),
-                        line("Regels", item_ids(&items).len()),
-                        line(
-                            "Gevolg",
-                            "de standaard factuur verdwijnt; facturen die er al mee gemaakt zijn blijven staan. Dit is niet terug te draaien",
-                        ),
-                    ],
-                };
-                this.approve(&run, TOOL, &built, true).await?;
+            Self::plan_standaardfactuur_verwijderen,
+        )
+        .await
+    }
+
+    /// What `standaardfactuur_verwijderen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_standaardfactuur_verwijderen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: IdArgs,
+    ) -> Result<Plan, Halt> {
+        let (now, items) = this.with_items(&run, "standaardfactuur", args.id).await?;
+        let naam = text_of(&now, "nummer");
+        let built = Built {
+            body: Value::Null,
+            title: format!("Standaard factuur {naam} verwijderen"),
+            lines: vec![
+                line("Standaard factuur", &naam),
+                line("Regels", item_ids(&items).len()),
+                line(
+                    "Gevolg",
+                    "de standaard factuur verdwijnt; facturen die er al mee gemaakt zijn blijven staan. Dit is niet terug te draaien",
+                ),
+            ],
+        };
+        Ok(Plan::new(
+            built,
+            true,
+            move |this, run, _built| async move {
                 this.change_done(
                     &run,
                     "DELETE",
@@ -502,8 +539,7 @@ impl EbMcp {
                 )
                 .await
             },
-        )
-        .await
+        ))
     }
 }
 

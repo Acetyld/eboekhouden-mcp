@@ -915,24 +915,27 @@ pub(super) fn voortgang_gewijzigd(
     if let Some((id, naam)) = voortgang_soort(args.soort.as_deref(), args.soort_id, soorten)?
         && Some(id) != old_soort
     {
-        lines.push(line(
-            "Soort wordt",
-            format!("{naam} (was {})", soort_naam(old_soort)),
-        ));
+        lines.push(
+            line(
+                "Soort wordt",
+                format!("{naam} (was {})", soort_naam(old_soort)),
+            )
+            .van_naar(soort_naam(old_soort), &naam),
+        );
         soort_id = Some(id);
     }
     if let Some(nieuw) = &args.onderwerp {
         let nieuw = onderwerp_ok(nieuw)?;
         if nieuw != old_onderwerp {
-            lines.push(line(
-                "Onderwerp wordt",
-                format!("{nieuw} (was {old_onderwerp})"),
-            ));
+            lines.push(
+                line("Onderwerp wordt", format!("{nieuw} (was {old_onderwerp})"))
+                    .van_naar(&old_onderwerp, &nieuw),
+            );
             onderwerp = nieuw;
         }
     }
     if let Some(nieuw) = &args.bericht {
-        lines.push(line("Bericht wordt", plain_text(nieuw)));
+        lines.push(line("Bericht wordt", plain_text(nieuw)).was(plain_text(&s(now, "body"))));
         bericht = json!(nieuw.trim());
     }
     if lines.len() == 2 {
@@ -1108,33 +1111,44 @@ pub(super) fn agenda_gewijzigd(
         .transpose()?
         .unwrap_or(old_tijd);
     if (datum, tijd) != (old_datum, old_tijd) {
-        lines.push(line(
-            "Wanneer wordt",
-            format!(
-                "{} om {:02}:{:02} (was {} om {:02}:{:02})",
-                dutch(datum),
-                tijd.0,
-                tijd.1,
-                dutch(old_datum),
-                old_tijd.0,
-                old_tijd.1
+        lines.push(
+            line(
+                "Wanneer wordt",
+                format!(
+                    "{} om {:02}:{:02} (was {} om {:02}:{:02})",
+                    dutch(datum),
+                    tijd.0,
+                    tijd.1,
+                    dutch(old_datum),
+                    old_tijd.0,
+                    old_tijd.1
+                ),
+            )
+            .van_naar(
+                format!(
+                    "{} om {:02}:{:02}",
+                    dutch(old_datum),
+                    old_tijd.0,
+                    old_tijd.1
+                ),
+                format!("{} om {:02}:{:02}", dutch(datum), tijd.0, tijd.1),
             ),
-        ));
+        );
     }
     let mut onderwerp = old_onderwerp.clone();
     if let Some(nieuw) = &args.onderwerp {
         let nieuw = onderwerp_ok(nieuw)?;
         if nieuw != old_onderwerp {
-            lines.push(line(
-                "Onderwerp wordt",
-                format!("{nieuw} (was {old_onderwerp})"),
-            ));
+            lines.push(
+                line("Onderwerp wordt", format!("{nieuw} (was {old_onderwerp})"))
+                    .van_naar(&old_onderwerp, &nieuw),
+            );
             onderwerp = nieuw;
         }
     }
     let mut bericht = now.get("body").cloned().unwrap_or(Value::Null);
     if let Some(nieuw) = &args.bericht {
-        lines.push(line("Bericht wordt", plain_text(nieuw)));
+        lines.push(line("Bericht wordt", plain_text(nieuw)).was(plain_text(&s(now, "body"))));
         bericht = json!(nieuw.trim());
     }
     let old_gebruiker = id_of(now, "gebruikerId");
@@ -1143,10 +1157,13 @@ pub(super) fn agenda_gewijzigd(
             let was = old_gebruiker
                 .and_then(|old| medewerker(old, users).ok())
                 .unwrap_or_else(|| "onbekend".to_owned());
-            lines.push(line(
-                "Medewerker wordt",
-                format!("{} (was {was})", medewerker(id, users)?),
-            ));
+            lines.push(
+                line(
+                    "Medewerker wordt",
+                    format!("{} (was {was})", medewerker(id, users)?),
+                )
+                .van_naar(&was, medewerker(id, users)?),
+            );
             Some(id)
         }
         _ => old_gebruiker,
@@ -1157,15 +1174,18 @@ pub(super) fn agenda_gewijzigd(
     let klaar = match args.afgehandeld.as_deref().map(str::trim) {
         None => old_klaar,
         Some("") => {
-            if old_klaar.is_some() {
-                lines.push(line("Afgehandeld", "wordt weer open"));
+            if let Some(was) = old_klaar {
+                lines.push(line("Afgehandeld", "wordt weer open").was(dutch(was)));
             }
             None
         }
         Some(datum) => {
             let datum = parse_date(datum)?;
             if Some(datum) != old_klaar {
-                lines.push(line("Afgehandeld op wordt", dutch(datum)));
+                lines.push(
+                    line("Afgehandeld op wordt", dutch(datum))
+                        .was(old_klaar.map(dutch).unwrap_or_default()),
+                );
             }
             Some(datum)
         }

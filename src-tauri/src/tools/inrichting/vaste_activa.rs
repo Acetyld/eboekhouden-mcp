@@ -728,7 +728,7 @@ fn afschrijvingen_boeken_built(
     })
 }
 
-impl EbMcp {
+impl Lezer {
     /// The groups and rekeningen the vaste-activa form offers.
     async fn activa_context(&self, run: &Run) -> Result<ActivaContext, String> {
         let groepen = groepen(&self.fetch(run, "vasteactivagroep", Vec::new()).await?);
@@ -929,15 +929,27 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Vast actief toegevoegd; data.id is het id",
-            move |this, run, args| async move {
-                let ctx = this.activa_context(&run).await?;
-                let built = vastactief_nieuw(&args, &ctx)?;
-                this.approve(&run, TOOL, &built, false).await?;
+            Self::plan_vastactief_toevoegen,
+        )
+        .await
+    }
+
+    /// What `vastactief_toevoegen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_vastactief_toevoegen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: VastactiefToevoegenArgs,
+    ) -> Result<Plan, Halt> {
+        let ctx = this.activa_context(&run).await?;
+        let built = vastactief_nieuw(&args, &ctx)?;
+        Ok(Plan::new(
+            built,
+            false,
+            move |this, run, built| async move {
                 this.change(&run, "POST", "vasteactiva", Some(&built.body))
                     .await
             },
-        )
-        .await
+        ))
     }
 
     #[tool(
@@ -962,18 +974,31 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Vast actief gewijzigd",
-            move |this, run, args| async move {
-                let now = this.vastactief_lezen(&run, args.id).await?;
-                let ctx = this.activa_context(&run).await?;
-                let recalc = args.schema_opnieuw.unwrap_or(false);
-                // A new schedule replaces the old one, booked lines and all: it always asks, and shows the schedule.
-                let schema = if recalc {
-                    Some(this.schema_lezen(&run, args.id).await?)
-                } else {
-                    None
-                };
-                let built = vastactief_gewijzigd(&args, &now, &ctx, schema.as_ref())?;
-                this.approve(&run, TOOL, &built, recalc).await?;
+            Self::plan_vastactief_wijzigen,
+        )
+        .await
+    }
+
+    /// What `vastactief_wijzigen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_vastactief_wijzigen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: VastactiefWijzigenArgs,
+    ) -> Result<Plan, Halt> {
+        let now = this.vastactief_lezen(&run, args.id).await?;
+        let ctx = this.activa_context(&run).await?;
+        let recalc = args.schema_opnieuw.unwrap_or(false);
+        // A new schedule replaces the old one, booked lines and all: it always asks, and shows the schedule.
+        let schema = if recalc {
+            Some(this.schema_lezen(&run, args.id).await?)
+        } else {
+            None
+        };
+        let built = vastactief_gewijzigd(&args, &now, &ctx, schema.as_ref())?;
+        Ok(Plan::new(
+            built,
+            recalc,
+            move |this, run, built| async move {
                 this.change_query_done(
                     &run,
                     "PUT",
@@ -983,8 +1008,7 @@ impl EbMcp {
                 )
                 .await
             },
-        )
-        .await
+        ))
     }
 
     #[tool(
@@ -1009,17 +1033,29 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Vast actief verwijderd",
-            move |this, run, args| async move {
-                let now = this.vastactief_lezen(&run, args.id).await?;
-                let ctx = this.activa_context(&run).await?;
-                let schema = this.schema_lezen(&run, args.id).await?;
-                let built = vastactief_weg(&now, &schema, &ctx)?;
-                this.approve(&run, TOOL, &built, true).await?;
+            Self::plan_vastactief_verwijderen,
+        )
+        .await
+    }
+
+    /// What `vastactief_verwijderen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_vastactief_verwijderen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: IdArgs,
+    ) -> Result<Plan, Halt> {
+        let now = this.vastactief_lezen(&run, args.id).await?;
+        let ctx = this.activa_context(&run).await?;
+        let schema = this.schema_lezen(&run, args.id).await?;
+        let built = vastactief_weg(&now, &schema, &ctx)?;
+        Ok(Plan::new(
+            built,
+            true,
+            move |this, run, _built| async move {
                 this.change_done(&run, "DELETE", &format!("vasteactiva/{}", args.id), None)
                     .await
             },
-        )
-        .await
+        ))
     }
 
     #[tool(
@@ -1044,20 +1080,28 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Afschrijvingen geboekt",
-            move |this, run, _args| async move {
-                let due = this.afschrijvingen_klaar(&run).await?;
-                if due == 0 {
-                    return Err(Halt::Error(
-                        "Er staan geen afschrijvingen klaar om te boeken".into(),
-                    ));
-                }
-                let per_activum = this.klaarstaand(&run).await?;
-                let built = afschrijvingen_boeken_built(due, &per_activum)?;
-                this.approve(&run, TOOL, &built, true).await?;
-                this.change(&run, "POST", "vasteactiva/boeken", None).await
-            },
+            Self::plan_afschrijvingen_boeken,
         )
         .await
+    }
+
+    /// What `afschrijvingen_boeken` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_afschrijvingen_boeken(
+        this: Lezer,
+        run: Arc<Run>,
+        _args: AccountArgs,
+    ) -> Result<Plan, Halt> {
+        let due = this.afschrijvingen_klaar(&run).await?;
+        if due == 0 {
+            return Err(Halt::Error(
+                "Er staan geen afschrijvingen klaar om te boeken".into(),
+            ));
+        }
+        let per_activum = this.klaarstaand(&run).await?;
+        let built = afschrijvingen_boeken_built(due, &per_activum)?;
+        Ok(Plan::new(built, true, move |this, run, _| async move {
+            this.change(&run, "POST", "vasteactiva/boeken", None).await
+        }))
     }
 }
 

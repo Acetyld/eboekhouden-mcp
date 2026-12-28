@@ -161,32 +161,53 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Betaallink gevonden. Toon hem aan de gebruiker en open hem niet; er is niets betaald en niets verstuurd.",
-            move |this, run, args| async move {
-                let id = args.id;
-                let rows = this.btwaangifte_rows(&run, "aangifte/gridtable", &[]).await?;
-                let row = rows
-                    .into_iter()
-                    .find(|row| row.get("id").and_then(Value::as_u64) == Some(id))
-                    .ok_or_else(|| format!("Er is geen verstuurde aangifte met id {id}; zie btwaangiftes"))?;
-                betaalbaar(&row)?;
-                let bedrag = match Verzonden::of(&row) {
-                    Verzonden::Aangifte | Verzonden::Suppletie => this
-                        .btwaangifte_get(&run, &format!("aangifte/aangifteomzetbelasting/{id}"), Vec::new())
-                        .await
-                        .ok()
-                        .and_then(|a| {
-                            a.get("berekening")
-                                .and_then(|b| b.get("totaalTeBetalenTerugTeVragen"))
-                                .and_then(|v| number(Some(v)).ok())
-                        }),
-                    _ => None,
-                };
-                // The screen opens a link the row has already: nothing changes at e-Boekhouden, so no approval.
-                if let Some(bestaand) = link(row.get("payUrl")) {
-                    return Ok(antwoord(&row, bedrag, &bestaand, true));
-                }
-                let built = voorstel(&row, bedrag);
-                this.approve(&run, TOOL, &built, true).await?;
+            Self::plan_btwaangifte_betaallink,
+        )
+        .await
+    }
+
+    /// What `btwaangifte_betaallink` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_btwaangifte_betaallink(
+        this: Lezer,
+        run: Arc<Run>,
+        args: BetaallinkArgs,
+    ) -> Result<Plan, Halt> {
+        let id = args.id;
+        let rows = this
+            .btwaangifte_rows(&run, "aangifte/gridtable", &[])
+            .await?;
+        let row = rows
+            .into_iter()
+            .find(|row| row.get("id").and_then(Value::as_u64) == Some(id))
+            .ok_or_else(|| {
+                format!("Er is geen verstuurde aangifte met id {id}; zie btwaangiftes")
+            })?;
+        betaalbaar(&row)?;
+        let bedrag = match Verzonden::of(&row) {
+            Verzonden::Aangifte | Verzonden::Suppletie => this
+                .btwaangifte_get(
+                    &run,
+                    &format!("aangifte/aangifteomzetbelasting/{id}"),
+                    Vec::new(),
+                )
+                .await
+                .ok()
+                .and_then(|a| {
+                    a.get("berekening")
+                        .and_then(|b| b.get("totaalTeBetalenTerugTeVragen"))
+                        .and_then(|v| number(Some(v)).ok())
+                }),
+            _ => None,
+        };
+        // The screen opens a link the row has already: nothing changes at e-Boekhouden, so no approval.
+        if let Some(bestaand) = link(row.get("payUrl")) {
+            return Ok(Plan::Klaar(antwoord(&row, bedrag, &bestaand, true)));
+        }
+        let built = voorstel(&row, bedrag);
+        Ok(Plan::new(
+            built,
+            true,
+            move |this, run, _built| async move {
                 let gestart = this.btwaangifte_betaling_starten(&run, id).await?;
                 let nieuw = link(gestart.get("startPaymentUrl")).ok_or_else(|| {
                     Halt::Error(
@@ -196,8 +217,7 @@ impl EbMcp {
                 })?;
                 Ok(antwoord(&row, bedrag, &nieuw, false))
             },
-        )
-        .await
+        ))
     }
 }
 

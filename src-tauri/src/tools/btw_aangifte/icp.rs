@@ -436,7 +436,7 @@ struct Opgave {
     record: Value,
 }
 
-impl EbMcp {
+impl Lezer {
     /// The opgave of a period as the screen opens it (`icpopgave/{jaar}/{periodType}/{periodId}`).
     async fn icp_opgave_van(&self, run: &Run, periode: IcpPeriode) -> Result<Opgave, String> {
         let record = self
@@ -495,7 +495,7 @@ impl EbMcp {
     }
 }
 
-impl EbMcp {
+impl Lezer {
     /// An opened opgave with its lines per rubriek and the sendings of its period, every row of them.
     async fn icp_opgave_inhoud(&self, run: &Run, periode: IcpPeriode) -> Result<Value, String> {
         let opgave = self.icp_opgave_van(run, periode).await?;
@@ -636,24 +636,34 @@ impl EbMcp {
             account.as_deref(),
             args,
             "ICP-opgave geopend; data geeft de opgave met zijn regels. Er is niets naar de Belastingdienst gestuurd.",
-            move |this, run, args| async move {
-                let periode = IcpPeriode::opgave(args.jaar, Some(args.periode_type), args.periode)?;
-                let built = Built {
-                    body: Value::Null,
-                    title: format!("ICP-opgave openen: {}", periode.naam()),
-                    lines: vec![
-                        line("ICP-opgave", periode.naam()),
-                        line(
-                            "Gevolg",
-                            "EB MCP opent de opgave van dit tijdvak zoals het scherm ICP-opgave dat doet en leest de regels. Bestaat er nog geen opgave, dan maakt e-Boekhouden daarbij mogelijk een lege opgave aan. Er gaat niets naar de Belastingdienst.",
-                        ),
-                    ],
-                };
-                this.approve(&run, TOOL, &built, false).await?;
-                Ok(this.icp_opgave_inhoud(&run, periode).await?)
-            },
+            Self::plan_icp_opgave_openen,
         )
         .await
+    }
+
+    /// What `icp_opgave_openen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_icp_opgave_openen(
+        _this: Lezer,
+        _run: Arc<Run>,
+        args: IcpOpgaveOpenenArgs,
+    ) -> Result<Plan, Halt> {
+        let periode = IcpPeriode::opgave(args.jaar, Some(args.periode_type), args.periode)?;
+        let built = Built {
+            body: Value::Null,
+            title: format!("ICP-opgave openen: {}", periode.naam()),
+            lines: vec![
+                line("ICP-opgave", periode.naam()),
+                line(
+                    "Gevolg",
+                    "EB MCP opent de opgave van dit tijdvak zoals het scherm ICP-opgave dat doet en leest de regels. Bestaat er nog geen opgave, dan maakt e-Boekhouden daarbij mogelijk een lege opgave aan. Er gaat niets naar de Belastingdienst.",
+                ),
+            ],
+        };
+        Ok(Plan::new(
+            built,
+            false,
+            move |this, run, _built| async move { Ok(this.icp_opgave_inhoud(&run, periode).await?) },
+        ))
     }
 
     #[tool(
@@ -678,11 +688,24 @@ impl EbMcp {
             account.as_deref(),
             args,
             "ICP-opgave gewijzigd. Er is niets naar de Belastingdienst gestuurd.",
-            move |this, run, args| async move {
-                let periode = IcpPeriode::opgave(args.jaar, Some(args.periode_type), args.periode)?;
-                let velden = opgave_velden(&args)?;
-                let built = opgave_wijzigen(periode, &velden);
-                this.approve(&run, TOOL, &built, true).await?;
+            Self::plan_icp_opgave_wijzigen,
+        )
+        .await
+    }
+
+    /// What `icp_opgave_wijzigen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_icp_opgave_wijzigen(
+        _this: Lezer,
+        _run: Arc<Run>,
+        args: IcpOpgaveWijzigenArgs,
+    ) -> Result<Plan, Halt> {
+        let periode = IcpPeriode::opgave(args.jaar, Some(args.periode_type), args.periode)?;
+        let velden = opgave_velden(&args)?;
+        let built = opgave_wijzigen(periode, &velden);
+        Ok(Plan::new(
+            built,
+            true,
+            move |this, run, _built| async move {
                 // Only now: opening the period may make an opgave.
                 let opgave = this.icp_opgave_van(&run, periode).await?;
                 let (body, gewijzigd) = opgave_body(&opgave.record, &velden)?;
@@ -691,8 +714,7 @@ impl EbMcp {
                     .await?;
                 Ok(json!({"antwoord": antwoord, "gewijzigd": gewijzigd}))
             },
-        )
-        .await
+        ))
     }
 
     #[tool(
@@ -717,44 +739,67 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Regel toegevoegd aan de ICP-opgave; data.id is het id. Er is niets naar de Belastingdienst gestuurd.",
-            move |this, run, args| async move {
-                let periode = IcpPeriode::opgave(args.jaar, Some(args.periode_type), args.periode)?;
-                let btw_nummer = check_btw_nummer(&args.btw_nummer)?;
-                let bedrag = check_bedrag(args.bedrag)?;
-                let gecorrigeerd = correctie(
-                    args.rubriek,
-                    periode,
-                    args.correctie_jaar,
-                    args.correctie_periode_type,
-                    args.correctie_periode,
-                    today().0,
-                )?;
-                let landen = this.btwaangifte_get(&run, "icpopgave/landen", Vec::new()).await?;
-                let (code, land_naam) = land(&landen, &args.land, args.rubriek, periode.start())?;
-                let mut lines = vec![
-                    line("ICP-opgave", periode.naam()),
-                    rubriek_line(args.rubriek),
-                    line("Land", &land_naam),
-                    line("Btw-nummer afnemer", &btw_nummer),
-                    line("Bedrag", euro_whole(bedrag)),
-                ];
-                if let Some(p) = gecorrigeerd {
-                    lines.push(line("Gecorrigeerd tijdvak", p.naam()));
-                }
-                lines.push(line("Gevolg", "de regel komt in de ICP-opgave in e-Boekhouden. Is er voor dit tijdvak nog geen opgave, dan maakt e-Boekhouden die mogelijk aan. Er gaat niets naar de Belastingdienst."));
-                let built = Built {
-                    body: Value::Null,
-                    title: format!("ICP-regel toevoegen: {} {}", land_naam, euro_whole(bedrag)),
-                    lines,
-                };
-                this.approve(&run, TOOL, &built, true).await?;
-                // Only now: opening the period may make an opgave.
-                let opgave = this.icp_opgave_van(&run, periode).await?;
-                let body = regel_body(None, args.rubriek, &opgave.ea_periode, &code, &btw_nummer, bedrag, gecorrigeerd);
-                this.btwaangifte_send(&run, "POST", "icpopgave/regels", Some(&body)).await
-            },
+            Self::plan_icp_regel_toevoegen,
         )
         .await
+    }
+
+    /// What `icp_regel_toevoegen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_icp_regel_toevoegen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: IcpRegelToevoegenArgs,
+    ) -> Result<Plan, Halt> {
+        let periode = IcpPeriode::opgave(args.jaar, Some(args.periode_type), args.periode)?;
+        let btw_nummer = check_btw_nummer(&args.btw_nummer)?;
+        let bedrag = check_bedrag(args.bedrag)?;
+        let gecorrigeerd = correctie(
+            args.rubriek,
+            periode,
+            args.correctie_jaar,
+            args.correctie_periode_type,
+            args.correctie_periode,
+            today().0,
+        )?;
+        let landen = this
+            .btwaangifte_get(&run, "icpopgave/landen", Vec::new())
+            .await?;
+        let (code, land_naam) = land(&landen, &args.land, args.rubriek, periode.start())?;
+        let mut lines = vec![
+            line("ICP-opgave", periode.naam()),
+            rubriek_line(args.rubriek),
+            line("Land", &land_naam),
+            line("Btw-nummer afnemer", &btw_nummer),
+            line("Bedrag", euro_whole(bedrag)),
+        ];
+        if let Some(p) = gecorrigeerd {
+            lines.push(line("Gecorrigeerd tijdvak", p.naam()));
+        }
+        lines.push(line("Gevolg", "de regel komt in de ICP-opgave in e-Boekhouden. Is er voor dit tijdvak nog geen opgave, dan maakt e-Boekhouden die mogelijk aan. Er gaat niets naar de Belastingdienst."));
+        let built = Built {
+            body: Value::Null,
+            title: format!("ICP-regel toevoegen: {} {}", land_naam, euro_whole(bedrag)),
+            lines,
+        };
+        Ok(Plan::new(
+            built,
+            true,
+            move |this, run, _built| async move {
+                // Only now: opening the period may make an opgave.
+                let opgave = this.icp_opgave_van(&run, periode).await?;
+                let body = regel_body(
+                    None,
+                    args.rubriek,
+                    &opgave.ea_periode,
+                    &code,
+                    &btw_nummer,
+                    bedrag,
+                    gecorrigeerd,
+                );
+                this.btwaangifte_send(&run, "POST", "icpopgave/regels", Some(&body))
+                    .await
+            },
+        ))
     }
 
     #[tool(
@@ -779,65 +824,104 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Regel van de ICP-opgave gewijzigd. Er is niets naar de Belastingdienst gestuurd.",
-            move |this, run, args| async move {
-                let periode = IcpPeriode::opgave(args.jaar, Some(args.periode_type), args.periode)?;
-                // Before the approval: the line, and so the opgave, exists already (from icp_opgave_openen), so
-                // opening its period makes nothing; a period without the line ends here with a refusal.
-                let opgave = this.icp_opgave_van(&run, periode).await?;
-                let (rubriek, regel) = this.icp_eigen_regel(&run, &opgave, args.id).await?;
-                let was_land = text_of(&regel, "land");
-                let was_nummer = text_of(&regel, "btwNummer");
-                let was_bedrag = number(regel.get("bedrag"))?;
-                let was_tijdvak = IcpPeriode::from_record(&regel, "periodId");
-
-                let btw_nummer = check_btw_nummer(args.btw_nummer.as_deref().unwrap_or(&was_nummer))?;
-                let bedrag = match args.bedrag {
-                    Some(bedrag) => check_bedrag(bedrag)?,
-                    None => was_bedrag.round() as i64,
-                };
-                let nieuw_tijdvak = args.correctie_jaar.is_some()
-                    || args.correctie_periode_type.is_some()
-                    || args.correctie_periode.is_some();
-                let gecorrigeerd = if nieuw_tijdvak {
-                    correctie(rubriek, periode, args.correctie_jaar, args.correctie_periode_type, args.correctie_periode, today().0)?
-                } else if rubriek.corrigeert() {
-                    Some(was_tijdvak.ok_or_else(|| "e-Boekhouden gaf deze correctie zonder het tijdvak dat hij corrigeert; geef correctie_jaar en correctie_periode_type".to_owned())?)
-                } else {
-                    None
-                };
-                let landen = this.btwaangifte_get(&run, "icpopgave/landen", Vec::new()).await?;
-                let (code, land_naam) = land(&landen, args.land.as_deref().unwrap_or(&was_land), rubriek, periode.start())?;
-
-                let mut lines = vec![line("ICP-opgave", periode.naam()), rubriek_line(rubriek)];
-                let mut toon = |label: &str, before: String, after: String| {
-                    if before != after {
-                        lines.push(line(&format!("{label} was"), known(before)));
-                        lines.push(line(&format!("{label} wordt"), after));
-                    }
-                };
-                toon("Land", was_land.to_ascii_uppercase(), code.clone());
-                toon("Btw-nummer afnemer", was_nummer, btw_nummer.clone());
-                toon("Bedrag", euro_whole(was_bedrag.round() as i64), euro_whole(bedrag));
-                toon(
-                    "Gecorrigeerd tijdvak",
-                    was_tijdvak.filter(|_| rubriek.corrigeert()).map(IcpPeriode::naam).unwrap_or_default(),
-                    gecorrigeerd.map(IcpPeriode::naam).unwrap_or_default(),
-                );
-                if lines.len() == 2 {
-                    return Err(Halt::Error("Er is niets gewijzigd: geef aan wat er anders moet".into()));
-                }
-                lines.push(line("Gevolg", "de regel verandert in de ICP-opgave in e-Boekhouden. Er gaat niets naar de Belastingdienst."));
-                let built = Built {
-                    body: regel_body(Some(args.id), rubriek, &opgave.ea_periode, &code, &btw_nummer, bedrag, gecorrigeerd),
-                    title: format!("ICP-regel wijzigen: {land_naam}"),
-                    lines,
-                };
-                this.approve(&run, TOOL, &built, true).await?;
-                this.btwaangifte_send(&run, "PUT", "icpopgave/regels", Some(&built.body))
-                    .await
-            },
+            Self::plan_icp_regel_wijzigen,
         )
         .await
+    }
+
+    /// What `icp_regel_wijzigen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_icp_regel_wijzigen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: IcpRegelWijzigenArgs,
+    ) -> Result<Plan, Halt> {
+        let periode = IcpPeriode::opgave(args.jaar, Some(args.periode_type), args.periode)?;
+        // Before the approval: the line, and so the opgave, exists already (from icp_opgave_openen), so
+        // opening its period makes nothing; a period without the line ends here with a refusal.
+        let opgave = this.icp_opgave_van(&run, periode).await?;
+        let (rubriek, regel) = this.icp_eigen_regel(&run, &opgave, args.id).await?;
+        let was_land = text_of(&regel, "land");
+        let was_nummer = text_of(&regel, "btwNummer");
+        let was_bedrag = number(regel.get("bedrag"))?;
+        let was_tijdvak = IcpPeriode::from_record(&regel, "periodId");
+
+        let btw_nummer = check_btw_nummer(args.btw_nummer.as_deref().unwrap_or(&was_nummer))?;
+        let bedrag = match args.bedrag {
+            Some(bedrag) => check_bedrag(bedrag)?,
+            None => was_bedrag.round() as i64,
+        };
+        let nieuw_tijdvak = args.correctie_jaar.is_some()
+            || args.correctie_periode_type.is_some()
+            || args.correctie_periode.is_some();
+        let gecorrigeerd = if nieuw_tijdvak {
+            correctie(
+                rubriek,
+                periode,
+                args.correctie_jaar,
+                args.correctie_periode_type,
+                args.correctie_periode,
+                today().0,
+            )?
+        } else if rubriek.corrigeert() {
+            Some(was_tijdvak.ok_or_else(|| "e-Boekhouden gaf deze correctie zonder het tijdvak dat hij corrigeert; geef correctie_jaar en correctie_periode_type".to_owned())?)
+        } else {
+            None
+        };
+        let landen = this
+            .btwaangifte_get(&run, "icpopgave/landen", Vec::new())
+            .await?;
+        let (code, land_naam) = land(
+            &landen,
+            args.land.as_deref().unwrap_or(&was_land),
+            rubriek,
+            periode.start(),
+        )?;
+
+        let mut lines = vec![line("ICP-opgave", periode.naam()), rubriek_line(rubriek)];
+        let mut toon = |label: &str, before: String, after: String| {
+            if before != after {
+                lines.push(line(&format!("{label} was"), known(before)));
+                lines.push(line(&format!("{label} wordt"), after));
+            }
+        };
+        toon("Land", was_land.to_ascii_uppercase(), code.clone());
+        toon("Btw-nummer afnemer", was_nummer, btw_nummer.clone());
+        toon(
+            "Bedrag",
+            euro_whole(was_bedrag.round() as i64),
+            euro_whole(bedrag),
+        );
+        toon(
+            "Gecorrigeerd tijdvak",
+            was_tijdvak
+                .filter(|_| rubriek.corrigeert())
+                .map(IcpPeriode::naam)
+                .unwrap_or_default(),
+            gecorrigeerd.map(IcpPeriode::naam).unwrap_or_default(),
+        );
+        if lines.len() == 2 {
+            return Err(Halt::Error(
+                "Er is niets gewijzigd: geef aan wat er anders moet".into(),
+            ));
+        }
+        lines.push(line("Gevolg", "de regel verandert in de ICP-opgave in e-Boekhouden. Er gaat niets naar de Belastingdienst."));
+        let built = Built {
+            body: regel_body(
+                Some(args.id),
+                rubriek,
+                &opgave.ea_periode,
+                &code,
+                &btw_nummer,
+                bedrag,
+                gecorrigeerd,
+            ),
+            title: format!("ICP-regel wijzigen: {land_naam}"),
+            lines,
+        };
+        Ok(Plan::new(built, true, move |this, run, built| async move {
+            this.btwaangifte_send(&run, "PUT", "icpopgave/regels", Some(&built.body))
+                .await
+        }))
     }
 
     #[tool(
@@ -862,35 +946,54 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Regel van de ICP-opgave verwijderd. Er is niets naar de Belastingdienst gestuurd.",
-            move |this, run, args| async move {
-                let periode = IcpPeriode::opgave(args.jaar, Some(args.periode_type), args.periode)?;
-                // Before the approval: the line, and so the opgave, exists already (from icp_opgave_openen), so
-                // opening its period makes nothing; a period without the line ends here with a refusal.
-                let opgave = this.icp_opgave_van(&run, periode).await?;
-                let (rubriek, regel) = this.icp_eigen_regel(&run, &opgave, args.id).await?;
-                let bedrag = number(regel.get("bedrag"))?;
-                let mut lines = vec![
-                    line("ICP-opgave", periode.naam()),
-                    rubriek_line(rubriek),
-                    line("Land", known(text_of(&regel, "land"))),
-                    line("Btw-nummer afnemer", known(text_of(&regel, "btwNummer"))),
-                    line("Bedrag", euro_whole(bedrag.round() as i64)),
-                ];
-                if let Some(p) = IcpPeriode::from_record(&regel, "periodId").filter(|_| rubriek.corrigeert()) {
-                    lines.push(line("Gecorrigeerd tijdvak", p.naam()));
-                }
-                lines.push(line("Gevolg", "de regel verdwijnt uit de ICP-opgave; dit is niet terug te draaien. Er gaat niets naar de Belastingdienst."));
-                let built = Built {
-                    body: Value::Null,
-                    title: format!("ICP-regel verwijderen: {}", periode.naam()),
-                    lines,
-                };
-                this.approve(&run, TOOL, &built, true).await?;
-                this.btwaangifte_send(&run, "DELETE", &format!("icpopgave/regels/{}", args.id), None)
-                    .await
-            },
+            Self::plan_icp_regel_verwijderen,
         )
         .await
+    }
+
+    /// What `icp_regel_verwijderen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_icp_regel_verwijderen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: IcpRegelVerwijderenArgs,
+    ) -> Result<Plan, Halt> {
+        let periode = IcpPeriode::opgave(args.jaar, Some(args.periode_type), args.periode)?;
+        // Before the approval: the line, and so the opgave, exists already (from icp_opgave_openen), so
+        // opening its period makes nothing; a period without the line ends here with a refusal.
+        let opgave = this.icp_opgave_van(&run, periode).await?;
+        let (rubriek, regel) = this.icp_eigen_regel(&run, &opgave, args.id).await?;
+        let bedrag = number(regel.get("bedrag"))?;
+        let mut lines = vec![
+            line("ICP-opgave", periode.naam()),
+            rubriek_line(rubriek),
+            line("Land", known(text_of(&regel, "land"))),
+            line("Btw-nummer afnemer", known(text_of(&regel, "btwNummer"))),
+            line("Bedrag", euro_whole(bedrag.round() as i64)),
+        ];
+        if let Some(p) =
+            IcpPeriode::from_record(&regel, "periodId").filter(|_| rubriek.corrigeert())
+        {
+            lines.push(line("Gecorrigeerd tijdvak", p.naam()));
+        }
+        lines.push(line("Gevolg", "de regel verdwijnt uit de ICP-opgave; dit is niet terug te draaien. Er gaat niets naar de Belastingdienst."));
+        let built = Built {
+            body: Value::Null,
+            title: format!("ICP-regel verwijderen: {}", periode.naam()),
+            lines,
+        };
+        Ok(Plan::new(
+            built,
+            true,
+            move |this, run, _built| async move {
+                this.btwaangifte_send(
+                    &run,
+                    "DELETE",
+                    &format!("icpopgave/regels/{}", args.id),
+                    None,
+                )
+                .await
+            },
+        ))
     }
 }
 

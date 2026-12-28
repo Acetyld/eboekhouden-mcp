@@ -11,6 +11,8 @@ use tokio::sync::{Mutex, Semaphore};
 use tokio::time::Instant as TokioInstant;
 use url::Url;
 
+use crate::stand::{self, Afloop, Verzoek};
+
 pub const API_BASE: &str = "https://secure20.e-boekhouden.nl/v1/api/";
 /// The same budget EB Sessions keeps (DECISIONS.md, 2026-10-30) for how many run at a time: 2.
 /// 60 starts a minute (Sherin's trial of 0.2.0, 2026-11-11: with the earlier 30 a tool that changes something was
@@ -101,6 +103,11 @@ impl EbClient {
         }
     }
 
+    #[cfg(test)]
+    pub fn nieuwe_minuut(&self) {
+        self.limiter.nieuwe_minuut();
+    }
+
     pub fn production() -> Self {
         Self::with_hosts(API_BASE, CLASSIC_BASE, EDITOR_BASE)
     }
@@ -142,6 +149,10 @@ impl EbClient {
                 return (call, None);
             }
         };
+        if let Some(refused) = stand::weiger(Verzoek::Editor { opslaan: false }) {
+            call.error = Some(refused);
+            return (call, None);
+        }
         let _permit = match self.limiter.acquire(QUEUE_WAIT).await {
             Ok(permit) => permit,
             Err(busy) => {
@@ -238,6 +249,12 @@ impl EbClient {
             call.error = Some("Ongeldig pad".into());
             return call;
         };
+        let opslaan = body.is_some_and(|b| b.get("saveChanges") == Some(&Value::Bool(true)));
+        let verzoek = Verzoek::Editor { opslaan };
+        if let Some(refused) = stand::weiger(verzoek) {
+            call.error = Some(refused);
+            return call;
+        }
         let started = Instant::now();
         let verb = if method == "POST" {
             reqwest::Method::POST
@@ -263,7 +280,10 @@ impl EbClient {
         if let Some(body) = body {
             request = request.json(body);
         }
-        match request.send().await {
+        let onderweg = stand::vertrekt(verzoek);
+        let result = request.send().await;
+        let verbonden = !matches!(&result, Err(e) if e.is_connect());
+        match result {
             Err(e) => {
                 call.error = Some(if e.is_timeout() {
                     "De sjabloon-editor van e-Boekhouden antwoordde niet binnen 30 s".into()
@@ -293,6 +313,7 @@ impl EbClient {
             }
         }
         call.duration_ms = started.elapsed().as_millis() as u64;
+        onderweg.afgelopen(&call, verbonden);
         call
     }
 
@@ -322,6 +343,10 @@ impl EbClient {
                 return (call, None);
             }
         };
+        if let Some(refused) = stand::weiger(Verzoek::Api("GET", path)) {
+            call.error = Some(refused);
+            return (call, None);
+        }
         let _permit = match self.limiter.acquire(QUEUE_WAIT).await {
             Ok(permit) => permit,
             Err(busy) => {
@@ -397,6 +422,11 @@ impl EbClient {
             json: None,
             error: None,
         };
+        if let Some(refused) = stand::weiger(Verzoek::Hub) {
+            call.error = Some(refused);
+            return call;
+        }
+        let onderweg = stand::vertrekt(Verzoek::Hub);
         match crate::hub::invoke(&self.base, cookies, hub, target, argument).await {
             Ok(crate::hub::Outcome::Done(result)) => {
                 call.status = 200;
@@ -414,6 +444,12 @@ impl EbClient {
             }
         }
         call.duration_ms = started.elapsed().as_millis() as u64;
+        // A job that stopped halfway may have done part of its work, whatever the hub said about it.
+        onderweg.einde(match call.status {
+            200 => Afloop::Gelukt,
+            401 => Afloop::Geweigerd,
+            _ => Afloop::Onzeker,
+        });
         call
     }
 
@@ -446,7 +482,14 @@ impl EbClient {
                 return call;
             }
         };
-        let patience = if method == "GET" {
+        let verzoek = Verzoek::Api(method, path);
+        if let Some(refused) = stand::weiger(verzoek) {
+            call.error = Some(refused);
+            return call;
+        }
+        // A change the user approved for `akkoord` reads everything again first: that waits out a window too.
+        let approved = stand::nu().is_some_and(|s| !s.geheugen);
+        let patience = if method == "GET" && !approved {
             QUEUE_WAIT
         } else {
             CHANGE_WAIT
@@ -487,8 +530,11 @@ impl EbClient {
         if let Some(token) = auth_token(cookies) {
             request = request.bearer_auth(token);
         }
+        let onderweg = stand::vertrekt(verzoek);
         let result = request.send().await;
         call.duration_ms = started.elapsed().as_millis() as u64;
+        // A connection that never came about carried nothing.
+        let verbonden = !matches!(&result, Err(e) if e.is_connect());
         match result {
             Err(e) => {
                 self.limiter.failed(None).await;
@@ -560,6 +606,7 @@ impl EbClient {
                 }
             }
         }
+        onderweg.afgelopen(&call, verbonden);
         call
     }
 
@@ -722,7 +769,10 @@ impl EbClient {
         query: &[(String, String)],
         cookies: &[(String, String)],
     ) -> (ApiCall, Option<ClassicPage>) {
-        let named = !page.is_empty()
+        let verzoek = Verzoek::Klassiek(page);
+        let refused = stand::weiger(verzoek);
+        let named = refused.is_none()
+            && !page.is_empty()
             && page.ends_with(".asp")
             && page
                 .chars()
@@ -739,14 +789,20 @@ impl EbClient {
                 bytes: 0,
                 rows: None,
                 json: None,
-                error: Some("Ongeldig pad".into()),
+                error: Some(refused.unwrap_or_else(|| "Ongeldig pad".into())),
             };
             return (call, None);
         };
         if !query.is_empty() {
             url.query_pairs_mut().extend_pairs(query);
         }
+        let onderweg = stand::vertrekt(verzoek);
         let (call, answer) = self.classic_call("GET", url, None, cookies).await;
+        // This page says in words what it did; the tool reads that. Without an answer nothing is certain.
+        onderweg.einde(match call.status {
+            200..=299 => Afloop::Gelukt,
+            _ => Afloop::Onzeker,
+        });
         let page = answer.map(|a| ClassicPage {
             body: a.body,
             location: a.location,
@@ -1427,6 +1483,12 @@ impl Limiter {
                 paused_until: None,
             }),
         }
+    }
+
+    /// As if a minute passed: for a test that makes more calls than a user does.
+    #[cfg(test)]
+    pub fn nieuwe_minuut(&self) {
+        self.lanes.lock().unwrap().clear();
     }
 
     /// The lane of the account the running task works for (`in_lane`), made on its first call.

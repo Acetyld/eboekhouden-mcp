@@ -780,53 +780,67 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Bedrijfsgegevens gewijzigd; data.bedrijfsgegevens is wat e-Boekhouden nu heeft",
-            move |this, run, args| async move {
-                let given = args.given();
-                let bic_given = given.iter().any(|(key, _)| *key == "bic");
-                // Bad input is refused before anything is read.
-                for (key, raw) in &given {
-                    if let Some(field) = BEDRIJF.iter().find(|f| f.key == *key) {
-                        clean(field, raw)?;
-                    }
-                }
-                let read = this.fetch(&run, MIJN_GEGEVENS, adm()).await?;
-                // Never save a form built from nothing: every field would go out empty.
-                if !read.is_object() {
-                    return Err(Halt::Error(
-                        "e-Boekhouden gaf de bedrijfsgegevens niet terug; er is niets gewijzigd"
-                            .into(),
-                    ));
-                }
-                let naam = read
-                    .get("bedrijf")
-                    .map(text)
-                    .unwrap_or_default();
-                let mut merged = merge(&read, BEDRIJF, BEDRIJF_KEEP, given)?;
-                // As e-Boekhouden's screen does when the IBAN changes: it looks up the BIC of the new one.
-                if merged.changed.contains(&"iban") && !bic_given {
-                    let iban = merged.body.get("iban").map(text).unwrap_or_default();
-                    let before = merged.body.get("bic").cloned();
-                    if !iban.is_empty() {
-                        let bic_field = &BIC;
-                        let stays = format!(
-                            "de BIC blijft {}; geef de BIC zelf mee als die niet bij het nieuwe IBAN past",
-                            before.as_ref().map(text).filter(|b| !b.is_empty()).unwrap_or_else(|| "leeg".into())
-                        );
-                        let looked_up = this.fetch(&run, "bic", vec![("iban".into(), iban)]).await;
-                        match looked_up {
-                            Err(_) => merged.lines.push(line(
+            Self::plan_bedrijfsgegevens_wijzigen,
+        )
+        .await
+    }
+
+    /// What `bedrijfsgegevens_wijzigen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_bedrijfsgegevens_wijzigen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: BedrijfsgegevensWijzigenArgs,
+    ) -> Result<Plan, Halt> {
+        let given = args.given();
+        let bic_given = given.iter().any(|(key, _)| *key == "bic");
+        // Bad input is refused before anything is read.
+        for (key, raw) in &given {
+            if let Some(field) = BEDRIJF.iter().find(|f| f.key == *key) {
+                clean(field, raw)?;
+            }
+        }
+        let read = this.fetch(&run, MIJN_GEGEVENS, adm()).await?;
+        // Never save a form built from nothing: every field would go out empty.
+        if !read.is_object() {
+            return Err(Halt::Error(
+                "e-Boekhouden gaf de bedrijfsgegevens niet terug; er is niets gewijzigd".into(),
+            ));
+        }
+        let naam = read.get("bedrijf").map(text).unwrap_or_default();
+        let mut merged = merge(&read, BEDRIJF, BEDRIJF_KEEP, given)?;
+        // As e-Boekhouden's screen does when the IBAN changes: it looks up the BIC of the new one.
+        if merged.changed.contains(&"iban") && !bic_given {
+            let iban = merged.body.get("iban").map(text).unwrap_or_default();
+            let before = merged.body.get("bic").cloned();
+            if !iban.is_empty() {
+                let bic_field = &BIC;
+                let stays = format!(
+                    "de BIC blijft {}; geef de BIC zelf mee als die niet bij het nieuwe IBAN past",
+                    before
+                        .as_ref()
+                        .map(text)
+                        .filter(|b| !b.is_empty())
+                        .unwrap_or_else(|| "leeg".into())
+                );
+                let looked_up = this.fetch(&run, "bic", vec![("iban".into(), iban)]).await;
+                match looked_up {
+                    Err(_) => merged.lines.push(line(
+                        "BIC",
+                        format!("EB MCP kon de BIC bij het nieuwe IBAN niet opzoeken; {stays}"),
+                    )),
+                    Ok(answer) => {
+                        let found = answer
+                            .as_str()
+                            .map(str::trim)
+                            .unwrap_or_default()
+                            .to_owned();
+                        if found.is_empty() {
+                            merged.lines.push(line(
                                 "BIC",
-                                format!("EB MCP kon de BIC bij het nieuwe IBAN niet opzoeken; {stays}"),
-                            )),
-                            Ok(answer) => {
-                                let found = answer.as_str().map(str::trim).unwrap_or_default().to_owned();
-                                if found.is_empty() {
-                                    merged.lines.push(line(
-                                        "BIC",
-                                        format!("e-Boekhouden vond geen BIC bij het nieuwe IBAN; {stays}"),
-                                    ));
-                                } else {
-                                    match clean(bic_field, &found) {
+                                format!("e-Boekhouden vond geen BIC bij het nieuwe IBAN; {stays}"),
+                            ));
+                        } else {
+                            match clean(bic_field, &found) {
                                         Err(_) => merged.lines.push(line(
                                             "BIC",
                                             format!("e-Boekhouden gaf bij het nieuwe IBAN geen geldige BIC ({found}); {stays}"),
@@ -839,53 +853,51 @@ impl EbMcp {
                                         }
                                         Ok(_) => {}
                                     }
-                                }
-                            }
                         }
                     }
                 }
-                let mut lines = vec![
-                    line("Account", &run.account.label),
-                    line(
-                        "Scherm",
-                        "Beheer > Mijn gegevens: de bedrijfsgegevens van deze administratie in e-Boekhouden",
-                    ),
-                ];
-                lines.append(&mut merged.lines);
-                lines.push(line(
-                    "Blijft gelijk",
-                    "alle andere velden gaan terug zoals ze nu in e-Boekhouden staan",
-                ));
-                let built = Built {
-                    body: Value::Object(merged.body),
-                    title: format!("Bedrijfsgegevens wijzigen: {}", known(naam)),
-                    lines,
-                };
-                this.approve(&run, TOOL, &built, true).await?;
-                let fresh = this.fetch(&run, MIJN_GEGEVENS, adm()).await?;
-                if !fresh.is_object() {
-                    return Err(Halt::Error(
+            }
+        }
+        let mut lines = vec![
+            line("Account", &run.account.label),
+            line(
+                "Scherm",
+                "Beheer > Mijn gegevens: de bedrijfsgegevens van deze administratie in e-Boekhouden",
+            ),
+        ];
+        lines.append(&mut merged.lines);
+        lines.push(line(
+            "Blijft gelijk",
+            "alle andere velden gaan terug zoals ze nu in e-Boekhouden staan",
+        ));
+        let built = Built {
+            body: Value::Object(merged.body),
+            title: format!("Bedrijfsgegevens wijzigen: {}", known(naam)),
+            lines,
+        };
+        Ok(Plan::new(built, true, move |this, run, built| async move {
+            let fresh = this.fetch(&run, MIJN_GEGEVENS, adm()).await?;
+            if !fresh.is_object() {
+                return Err(Halt::Error(
                         "e-Boekhouden gaf de bedrijfsgegevens na het akkoord niet terug; er is niets opgeslagen. Vraag de wijziging opnieuw aan."
                             .into(),
                     ));
-                }
-                let body = rebuild(
-                    &fresh,
-                    BEDRIJF,
-                    BEDRIJF_KEEP,
-                    &built.body,
-                    &merged.changed,
-                    "bedrijfsgegevens",
-                )?;
-                let answer = saved(
-                    this.change_query(&run, "PUT", MIJN_GEGEVENS, &adm(), Some(&body))
-                        .await?,
-                )?;
-                let now = this.fetch(&run, MIJN_GEGEVENS, adm()).await.ok();
-                Ok(json!({"opgeslagen": answer, "bedrijfsgegevens": now}))
-            },
-        )
-        .await
+            }
+            let body = rebuild(
+                &fresh,
+                BEDRIJF,
+                BEDRIJF_KEEP,
+                &built.body,
+                &merged.changed,
+                "bedrijfsgegevens",
+            )?;
+            let answer = saved(
+                this.change_query(&run, "PUT", MIJN_GEGEVENS, &adm(), Some(&body))
+                    .await?,
+            )?;
+            let now = this.fetch(&run, MIJN_GEGEVENS, adm()).await.ok();
+            Ok(json!({"opgeslagen": answer, "bedrijfsgegevens": now}))
+        }))
     }
 
     #[tool(
@@ -930,56 +942,62 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Factuuradres gewijzigd; data.factuuradres is wat e-Boekhouden nu heeft",
-            move |this, run, args| async move {
-                let given = args.given();
-                for (key, raw) in &given {
-                    if let Some(field) = FACTUUR.iter().find(|f| f.key == *key) {
-                        clean(field, raw)?;
-                    }
-                }
-                let read = this.fetch(&run, FACTUURADRES, Vec::new()).await?;
-                let mut merged = merge(&read, FACTUUR, &[], given)?;
-                let mut lines = vec![
-                    line("Account", &run.account.label),
-                    line(
-                        "Scherm",
-                        "Beheer > Mijn gegevens > Factuuradres: waar e-Boekhouden zijn eigen facturen voor het abonnement heen stuurt",
-                    ),
-                ];
-                lines.append(&mut merged.lines);
-                if merged.changed.contains(&"emailFactuur") {
-                    lines.push(line(
-                        "Gevolg",
-                        "e-Boekhouden mailt zijn facturen voortaan naar het nieuwe e-mailadres",
-                    ));
-                }
-                lines.push(line(
-                    "Blijft gelijk",
-                    "alle andere velden gaan terug zoals ze nu in e-Boekhouden staan",
-                ));
-                let built = Built {
-                    body: Value::Object(merged.body),
-                    title: "Factuuradres wijzigen".into(),
-                    lines,
-                };
-                this.approve(&run, TOOL, &built, true).await?;
-                let fresh = this.fetch(&run, FACTUURADRES, Vec::new()).await?;
-                let body = rebuild(
-                    &fresh,
-                    FACTUUR,
-                    &[],
-                    &built.body,
-                    &merged.changed,
-                    "gegevens van het factuuradres",
-                )?;
-                let answer = this
-                    .change(&run, "PUT", FACTUURADRES, Some(&body))
-                    .await?;
-                let now = this.fetch(&run, FACTUURADRES, Vec::new()).await.ok();
-                Ok(json!({"opgeslagen": answer, "factuuradres": now}))
-            },
+            Self::plan_factuuradres_wijzigen,
         )
         .await
+    }
+
+    /// What `factuuradres_wijzigen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_factuuradres_wijzigen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: FactuuradresWijzigenArgs,
+    ) -> Result<Plan, Halt> {
+        let given = args.given();
+        for (key, raw) in &given {
+            if let Some(field) = FACTUUR.iter().find(|f| f.key == *key) {
+                clean(field, raw)?;
+            }
+        }
+        let read = this.fetch(&run, FACTUURADRES, Vec::new()).await?;
+        let mut merged = merge(&read, FACTUUR, &[], given)?;
+        let mut lines = vec![
+            line("Account", &run.account.label),
+            line(
+                "Scherm",
+                "Beheer > Mijn gegevens > Factuuradres: waar e-Boekhouden zijn eigen facturen voor het abonnement heen stuurt",
+            ),
+        ];
+        lines.append(&mut merged.lines);
+        if merged.changed.contains(&"emailFactuur") {
+            lines.push(line(
+                "Gevolg",
+                "e-Boekhouden mailt zijn facturen voortaan naar het nieuwe e-mailadres",
+            ));
+        }
+        lines.push(line(
+            "Blijft gelijk",
+            "alle andere velden gaan terug zoals ze nu in e-Boekhouden staan",
+        ));
+        let built = Built {
+            body: Value::Object(merged.body),
+            title: "Factuuradres wijzigen".into(),
+            lines,
+        };
+        Ok(Plan::new(built, true, move |this, run, built| async move {
+            let fresh = this.fetch(&run, FACTUURADRES, Vec::new()).await?;
+            let body = rebuild(
+                &fresh,
+                FACTUUR,
+                &[],
+                &built.body,
+                &merged.changed,
+                "gegevens van het factuuradres",
+            )?;
+            let answer = this.change(&run, "PUT", FACTUURADRES, Some(&body)).await?;
+            let now = this.fetch(&run, FACTUURADRES, Vec::new()).await.ok();
+            Ok(json!({"opgeslagen": answer, "factuuradres": now}))
+        }))
     }
 
     #[tool(

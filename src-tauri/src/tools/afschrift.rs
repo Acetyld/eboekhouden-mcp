@@ -326,44 +326,57 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Afschrift ingelezen; data.ingelezen is het aantal nieuwe bankregels",
-            move |this, run, args| async move {
-                crate::upload::only_one(
-                    args.pad.as_deref(),
-                    args.inhoud_base64.as_deref(),
-                    args.upload_id.as_deref(),
-                )?;
-                let uploaded = match args
-                    .upload_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    Some(id) => Some(crate::upload::fetch(id).await?),
-                    None => None,
-                };
-                let (inhoud, naam) = match &uploaded {
-                    Some(f) => (
-                        Some(f.base64.as_str()),
-                        Some(args.naam.as_deref().unwrap_or(&f.naam)),
-                    ),
-                    None => (args.inhoud_base64.as_deref(), args.naam.as_deref()),
-                };
-                let (name, bytes) = read_statement(args.pad.as_deref(), inhoud, naam)?;
-                let ledgers = ledgers_of(
-                    &this
-                        .fetch(&run, "grootboekrekening/bankgiro", Vec::new())
-                        .await?,
-                );
-                let proposed = statement_of(&args, &name, &bytes, ledgers)?;
-                let built = Built {
-                    body: proposed.as_args(),
-                    title: proposed.title(),
-                    lines: proposed.lines(),
-                };
-                run.attach_statement(proposed);
-                // Always with approval, whatever the account allows for a single booking: this brings in many
-                // lines at once, and which ones is the user's choice on the sheet.
-                this.approve(&run, TOOL, &built, true).await?;
+            Self::plan_afschrift_inlezen,
+        )
+        .await
+    }
+
+    /// What `afschrift_inlezen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_afschrift_inlezen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: AfschriftInlezenArgs,
+    ) -> Result<Plan, Halt> {
+        crate::upload::only_one(
+            args.pad.as_deref(),
+            args.inhoud_base64.as_deref(),
+            args.upload_id.as_deref(),
+        )?;
+        let uploaded = match args
+            .upload_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(id) => Some(crate::upload::fetch(id).await?),
+            None => None,
+        };
+        let (inhoud, naam) = match &uploaded {
+            Some(f) => (
+                Some(f.base64.as_str()),
+                Some(args.naam.as_deref().unwrap_or(&f.naam)),
+            ),
+            None => (args.inhoud_base64.as_deref(), args.naam.as_deref()),
+        };
+        let (name, bytes) = read_statement(args.pad.as_deref(), inhoud, naam)?;
+        let ledgers = ledgers_of(
+            &this
+                .fetch(&run, "grootboekrekening/bankgiro", Vec::new())
+                .await?,
+        );
+        let proposed = statement_of(&args, &name, &bytes, ledgers)?;
+        let built = Built {
+            body: proposed.as_args(),
+            title: proposed.title(),
+            lines: proposed.lines(),
+        };
+        run.attach_statement(proposed);
+        // Always with approval, whatever the account allows for a single booking: this brings in many
+        // lines at once, and which ones is the user's choice on the sheet.
+        Ok(Plan::new(
+            built,
+            true,
+            move |this, run, _built| async move {
                 // What goes out is the statement as the user left it, not as this tool made it.
                 let statement = run.approved_statement().ok_or_else(|| {
                     Halt::Error(
@@ -386,8 +399,7 @@ impl EbMcp {
                     })?;
                 this.read_in(&run, &statement, &chosen, ledger).await
             },
-        )
-        .await
+        ))
     }
 
     /// Sends the chosen lines to e-Boekhouden the way its own upload screen does.

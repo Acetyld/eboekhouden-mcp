@@ -621,7 +621,7 @@ fn bankregel_opmerking_built(
         lines: vec![
             line("Bankregel", bankregel.label()),
             line("Opmerking nu", shown(&nu)),
-            line("Nieuwe opmerking", shown(nieuw)),
+            line("Nieuwe opmerking", shown(nieuw)).was(shown(&nu)),
         ],
     })
 }
@@ -629,7 +629,7 @@ fn bankregel_opmerking_built(
 /// The setting e-Boekhouden's importregel form reads to offer the extended btw codes.
 const UITGEBREIDE_BTW: &str = "setting/administratie.use-extended-btwcodes";
 
-impl EbMcp {
+impl Lezer {
     /// The tegenrekeningen and btw codes the importregel form offers: `btwinfo/info`, kept for today and to the
     /// plain codes unless the administration uses the extended ones (the form's `filterInfo` and `simpleExtended`).
     async fn regel_context(&self, run: &Run) -> Result<RegelContext, String> {
@@ -736,15 +736,27 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Importregel toegevoegd; data.id is het id",
-            move |this, run, args| async move {
-                let ctx = this.regel_context(&run).await?;
-                let built = importregel_nieuw(&args, &ctx)?;
-                this.approve(&run, TOOL, &built, false).await?;
+            Self::plan_importregel_toevoegen,
+        )
+        .await
+    }
+
+    /// What `importregel_toevoegen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_importregel_toevoegen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: ImportregelToevoegenArgs,
+    ) -> Result<Plan, Halt> {
+        let ctx = this.regel_context(&run).await?;
+        let built = importregel_nieuw(&args, &ctx)?;
+        Ok(Plan::new(
+            built,
+            false,
+            move |this, run, built| async move {
                 this.change(&run, "POST", "importregel", Some(&built.body))
                     .await
             },
-        )
-        .await
+        ))
     }
 
     #[tool(
@@ -769,24 +781,36 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Importregel gewijzigd",
-            move |this, run, args| async move {
-                let now = this
-                    .fetch(&run, &format!("importregel/{}", args.id), Vec::new())
-                    .await?;
-                if now.is_null() {
-                    return Err(Halt::Error(format!(
-                        "Er is geen importregel met id {}",
-                        args.id
-                    )));
-                }
-                let ctx = this.regel_context(&run).await?;
-                let built = importregel_gewijzigd(&args, &now, &ctx)?;
-                this.approve(&run, TOOL, &built, false).await?;
+            Self::plan_importregel_wijzigen,
+        )
+        .await
+    }
+
+    /// What `importregel_wijzigen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_importregel_wijzigen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: ImportregelWijzigenArgs,
+    ) -> Result<Plan, Halt> {
+        let now = this
+            .fetch(&run, &format!("importregel/{}", args.id), Vec::new())
+            .await?;
+        if now.is_null() {
+            return Err(Halt::Error(format!(
+                "Er is geen importregel met id {}",
+                args.id
+            )));
+        }
+        let ctx = this.regel_context(&run).await?;
+        let built = importregel_gewijzigd(&args, &now, &ctx)?;
+        Ok(Plan::new(
+            built,
+            false,
+            move |this, run, built| async move {
                 this.change_done(&run, "PUT", "importregel", Some(&built.body))
                     .await
             },
-        )
-        .await
+        ))
     }
 
     #[tool(
@@ -811,24 +835,36 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Importregel verwijderd",
-            move |this, run, args| async move {
-                let now = this
-                    .fetch(&run, &format!("importregel/{}", args.id), Vec::new())
-                    .await?;
-                if now.is_null() {
-                    return Err(Halt::Error(format!(
-                        "Er is geen importregel met id {}",
-                        args.id
-                    )));
-                }
-                let ctx = this.regel_context(&run).await?;
-                let built = importregel_weg(&now, &ctx)?;
-                this.approve(&run, TOOL, &built, true).await?;
+            Self::plan_importregel_verwijderen,
+        )
+        .await
+    }
+
+    /// What `importregel_verwijderen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_importregel_verwijderen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: IdArgs,
+    ) -> Result<Plan, Halt> {
+        let now = this
+            .fetch(&run, &format!("importregel/{}", args.id), Vec::new())
+            .await?;
+        if now.is_null() {
+            return Err(Halt::Error(format!(
+                "Er is geen importregel met id {}",
+                args.id
+            )));
+        }
+        let ctx = this.regel_context(&run).await?;
+        let built = importregel_weg(&now, &ctx)?;
+        Ok(Plan::new(
+            built,
+            true,
+            move |this, run, _built| async move {
                 this.change_done(&run, "DELETE", &format!("importregel/{}", args.id), None)
                     .await
             },
-        )
-        .await
+        ))
     }
 
     #[tool(
@@ -853,28 +889,39 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Bankregels opnieuw verwerkt; data.countMutatie is het aantal geboekte mutaties, data.countErrors het aantal dat niet lukte",
-            move |this, run, _args| async move {
-                let count = this
-                    .fetch(
-                        &run,
-                        "import/countImport",
-                        vec![("countNietVerwerkt".to_owned(), "true".to_owned())],
-                    )
-                    .await?;
-                let niet_verwerkt = count.as_u64().ok_or_else(|| {
-                    Halt::Error("e-Boekhouden gaf het aantal niet verwerkte bankregels in een onbekende vorm terug".into())
-                })?;
-                // Only the count of the rules is needed: the grid's rowCount.
-                let regels = this
-                    .fetch(&run, "importregel/gridtable", grid(Some(1), None)?)
-                    .await?;
-                let aantal = regels.get("rowCount").and_then(Value::as_u64);
-                let built = importregels_verwerken_built(niet_verwerkt, aantal)?;
-                this.approve(&run, TOOL, &built, true).await?;
-                this.change(&run, "POST", "import/verwerk", None).await
-            },
+            Self::plan_importregels_verwerken,
         )
         .await
+    }
+
+    /// What `importregels_verwerken` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_importregels_verwerken(
+        this: Lezer,
+        run: Arc<Run>,
+        _args: AccountArgs,
+    ) -> Result<Plan, Halt> {
+        let count = this
+            .fetch(
+                &run,
+                "import/countImport",
+                vec![("countNietVerwerkt".to_owned(), "true".to_owned())],
+            )
+            .await?;
+        let niet_verwerkt = count.as_u64().ok_or_else(|| {
+            Halt::Error(
+                "e-Boekhouden gaf het aantal niet verwerkte bankregels in een onbekende vorm terug"
+                    .into(),
+            )
+        })?;
+        // Only the count of the rules is needed: the grid's rowCount.
+        let regels = this
+            .fetch(&run, "importregel/gridtable", grid(Some(1), None)?)
+            .await?;
+        let aantal = regels.get("rowCount").and_then(Value::as_u64);
+        let built = importregels_verwerken_built(niet_verwerkt, aantal)?;
+        Ok(Plan::new(built, true, move |this, run, _| async move {
+            this.change(&run, "POST", "import/verwerk", None).await
+        }))
     }
 
     #[tool(
@@ -899,23 +946,35 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Opmerking bij de bankregel opgeslagen; bankregels toont hem in het veld opmerking",
-            move |this, run, args| async move {
-                // Only an unprocessed line: the same lookup as mutatie_toevoegen with bankregel_id.
-                let bankregel = this.bankregel(&run, args.bankregel_id).await?;
-                let model = this
-                    .fetch(
-                        &run,
-                        &format!("import/opmerking/{}", args.bankregel_id),
-                        Vec::new(),
-                    )
-                    .await?;
-                let built = bankregel_opmerking_built(&bankregel, &model, &args.opmerking)?;
-                this.approve(&run, TOOL, &built, false).await?;
+            Self::plan_bankregel_opmerking_wijzigen,
+        )
+        .await
+    }
+
+    /// What `bankregel_opmerking_wijzigen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_bankregel_opmerking_wijzigen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: BankregelOpmerkingWijzigenArgs,
+    ) -> Result<Plan, Halt> {
+        // Only an unprocessed line: the same lookup as mutatie_toevoegen with bankregel_id.
+        let bankregel = this.bankregel(&run, args.bankregel_id).await?;
+        let model = this
+            .fetch(
+                &run,
+                &format!("import/opmerking/{}", args.bankregel_id),
+                Vec::new(),
+            )
+            .await?;
+        let built = bankregel_opmerking_built(&bankregel, &model, &args.opmerking)?;
+        Ok(Plan::new(
+            built,
+            false,
+            move |this, run, built| async move {
                 this.change_done(&run, "PUT", "import/opmerking", Some(&built.body))
                     .await
             },
-        )
-        .await
+        ))
     }
 }
 

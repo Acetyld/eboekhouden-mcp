@@ -48,7 +48,7 @@ pub(super) const DESTRUCTIVE: &[&str] = &[
     "facturen_mailen",
 ];
 
-impl EbMcp {
+impl Lezer {
     /// The quote's number, read before anything is built: it also proves the quote exists.
     async fn offerte_nummer(&self, run: &Run, id: u64) -> Result<String, String> {
         let offerte = self
@@ -110,37 +110,75 @@ impl EbMcp {
     ) -> Result<CallToolResult, McpError> {
         const TOOL: &str = "offerte_mailen";
         let account = args.account.clone();
-        self.write_tool(&context, TOOL, account.as_deref(), args, "Offerte verstuurd per e-mail", move |this, run, args| async move {
-            let offerte = this.fetch(&run, &format!("offerte/{}", args.id), Vec::new()).await?;
-            let nummer = s(&offerte, "nummer");
-            let relatie_id = id_of(&offerte, "relatieId").unwrap_or(0);
-            let relatie = this.fetch(&run, &format!("relatie/{relatie_id}"), Vec::new()).await?;
-            let template = match args.sjabloon_id {
-                Some(sjabloon) => {
-                    let voor_offertes = this.fetch(&run, "emailsjabloonab/forofferte", Vec::new()).await?;
-                    if !rows(&voor_offertes).iter().any(|t| id_of(t, "id") == Some(sjabloon)) {
-                        return Err(Halt::Error(format!(
-                            "E-mailsjabloon {sjabloon} is niet voor offertes te kiezen; zet het aan voor offertes met emailsjabloon_wijzigen of kies een ander"
-                        )));
-                    }
-                    Some(this.fetch(&run, &format!("offerte/getmaildata/{}/{sjabloon}", args.id), Vec::new()).await?)
+        self.write_tool(
+            &context,
+            TOOL,
+            account.as_deref(),
+            args,
+            "Offerte verstuurd per e-mail",
+            Self::plan_offerte_mailen,
+        )
+        .await
+    }
+
+    /// What `offerte_mailen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_offerte_mailen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: OfferteMailenArgs,
+    ) -> Result<Plan, Halt> {
+        let offerte = this
+            .fetch(&run, &format!("offerte/{}", args.id), Vec::new())
+            .await?;
+        let nummer = s(&offerte, "nummer");
+        let relatie_id = id_of(&offerte, "relatieId").unwrap_or(0);
+        let relatie = this
+            .fetch(&run, &format!("relatie/{relatie_id}"), Vec::new())
+            .await?;
+        let template = match args.sjabloon_id {
+            Some(sjabloon) => {
+                let voor_offertes = this
+                    .fetch(&run, "emailsjabloonab/forofferte", Vec::new())
+                    .await?;
+                if !rows(&voor_offertes)
+                    .iter()
+                    .any(|t| id_of(t, "id") == Some(sjabloon))
+                {
+                    return Err(Halt::Error(format!(
+                        "E-mailsjabloon {sjabloon} is niet voor offertes te kiezen; zet het aan voor offertes met emailsjabloon_wijzigen of kies een ander"
+                    )));
                 }
-                None => None,
-            };
-            let user = this.fetch(&run, "user", Vec::new()).await?;
-            let mail = offerte_mail(&args, template.as_ref(), &relatie, &user)?;
-            let pdf = args.pdf.unwrap_or(true);
-            let built = offerte_mail_built(&nummer, &mail, pdf);
-            this.approve(&run, TOOL, &built, true).await?;
+                Some(
+                    this.fetch(
+                        &run,
+                        &format!("offerte/getmaildata/{}/{sjabloon}", args.id),
+                        Vec::new(),
+                    )
+                    .await?,
+                )
+            }
+            None => None,
+        };
+        let user = this.fetch(&run, "user", Vec::new()).await?;
+        let mail = offerte_mail(&args, template.as_ref(), &relatie, &user)?;
+        let pdf = args.pdf.unwrap_or(true);
+        let built = offerte_mail_built(&nummer, &mail, pdf);
+        Ok(Plan::new(built, true, move |this, run, built| async move {
             let sent = this
-                .change(&run, "POST", &format!("offerte/verstuur/{}/{pdf}", args.id), Some(&built.body))
+                .change(
+                    &run,
+                    "POST",
+                    &format!("offerte/verstuur/{}/{pdf}", args.id),
+                    Some(&built.body),
+                )
                 .await?;
             if let Some(why) = mail_failed(&sent) {
-                return Err(Halt::Error(format!("e-Boekhouden kon de offerte niet versturen: {why}")));
+                return Err(Halt::Error(format!(
+                    "e-Boekhouden kon de offerte niet versturen: {why}"
+                )));
             }
             Ok(json!({"verstuurd_aan": mail.aan, "offerte": nummer}))
-        })
-        .await
+        }))
     }
 
     #[tool(
@@ -165,66 +203,78 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Factuur gemaakt van de offerte; data.id is het id en data.nummer het factuurnummer",
-            move |this, run, args| async move {
-                let deel = args.deel()?;
-                let offerte = this
-                    .fetch(&run, &format!("offerte/{}", args.id), Vec::new())
-                    .await?;
-                let regels = this
+            Self::plan_offerte_factureren,
+        )
+        .await
+    }
+
+    /// What `offerte_factureren` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_offerte_factureren(
+        this: Lezer,
+        run: Arc<Run>,
+        args: OfferteFacturerenArgs,
+    ) -> Result<Plan, Halt> {
+        let deel = args.deel()?;
+        let offerte = this
+            .fetch(&run, &format!("offerte/{}", args.id), Vec::new())
+            .await?;
+        let regels = this
+            .fetch(
+                &run,
+                &format!("offerteregel/getbyofferteid/{}", args.id),
+                Vec::new(),
+            )
+            .await?;
+        let berekend = match &deel {
+            Deel::Regels(_) => None,
+            Deel::Percentage(t) | Deel::Bedrag(t) => {
+                let per_regel = this
                     .fetch(
                         &run,
-                        &format!("offerteregel/getbyofferteid/{}", args.id),
+                        "Administratie/isBtwBerekeningAdministration",
                         Vec::new(),
                     )
                     .await?;
-                let berekend = match &deel {
-                    Deel::Regels(_) => None,
-                    Deel::Percentage(t) | Deel::Bedrag(t) => {
-                        let per_regel = this
-                            .fetch(
-                                &run,
-                                "Administratie/isBtwBerekeningAdministration",
-                                Vec::new(),
-                            )
-                            .await?;
-                        if per_regel.as_bool() == Some(true) {
-                            let how = if matches!(deel, Deel::Percentage(_)) {
-                                "percentageBedrag"
-                            } else {
-                                "herberekenBedrag"
-                            };
-                            Some(
-                                this.fetch(
-                                    &run,
-                                    &format!("offerteregel/{how}/{}/{}", args.id, js_number(*t)),
-                                    Vec::new(),
-                                )
-                                .await?,
-                            )
-                        } else {
-                            None
-                        }
-                    }
-                };
-                let relatie_id = id_of(&offerte, "relatieId").unwrap_or(0);
-                let relatie = this
-                    .fetch(&run, &format!("relatie/{relatie_id}"), Vec::new())
-                    .await?;
-                let books = this.books(&run).await?;
-                let factuur_context = this.factuur_context(&run).await?;
-                let bron = OfferteBron {
-                    offerte: &offerte,
-                    regels: &regels,
-                    berekend: berekend.as_ref(),
-                    relatie: &relatie,
-                };
-                let built = offerte_factuur(&args, &deel, &bron, &factuur_context, &books)?;
-                this.approve(&run, TOOL, &built, false).await?;
+                if per_regel.as_bool() == Some(true) {
+                    let how = if matches!(deel, Deel::Percentage(_)) {
+                        "percentageBedrag"
+                    } else {
+                        "herberekenBedrag"
+                    };
+                    Some(
+                        this.fetch(
+                            &run,
+                            &format!("offerteregel/{how}/{}/{}", args.id, js_number(*t)),
+                            Vec::new(),
+                        )
+                        .await?,
+                    )
+                } else {
+                    None
+                }
+            }
+        };
+        let relatie_id = id_of(&offerte, "relatieId").unwrap_or(0);
+        let relatie = this
+            .fetch(&run, &format!("relatie/{relatie_id}"), Vec::new())
+            .await?;
+        let books = this.books(&run).await?;
+        let factuur_context = this.factuur_context(&run).await?;
+        let bron = OfferteBron {
+            offerte: &offerte,
+            regels: &regels,
+            berekend: berekend.as_ref(),
+            relatie: &relatie,
+        };
+        let built = offerte_factuur(&args, &deel, &bron, &factuur_context, &books)?;
+        Ok(Plan::new(
+            built,
+            false,
+            move |this, run, built| async move {
                 this.change(&run, "POST", "factuur/model", Some(&built.body))
                     .await
             },
-        )
-        .await
+        ))
     }
 
     #[tool(
@@ -289,18 +339,30 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Voortgang toegevoegd; data.id is het id",
-            move |this, run, args| async move {
-                let nummer = this.offerte_nummer(&run, args.offerte_id).await?;
-                let soorten = this
-                    .fetch(&run, "voortgangsoort/selectlist", Vec::new())
-                    .await?;
-                let built = voortgang_nieuw(&args, &nummer, &soorten)?;
-                this.approve(&run, TOOL, &built, false).await?;
+            Self::plan_offerte_voortgang_toevoegen,
+        )
+        .await
+    }
+
+    /// What `offerte_voortgang_toevoegen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_offerte_voortgang_toevoegen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: OfferteVoortgangToevoegenArgs,
+    ) -> Result<Plan, Halt> {
+        let nummer = this.offerte_nummer(&run, args.offerte_id).await?;
+        let soorten = this
+            .fetch(&run, "voortgangsoort/selectlist", Vec::new())
+            .await?;
+        let built = voortgang_nieuw(&args, &nummer, &soorten)?;
+        Ok(Plan::new(
+            built,
+            false,
+            move |this, run, built| async move {
                 this.change(&run, "POST", "offertevoortgang", Some(&built.body))
                     .await
             },
-        )
-        .await
+        ))
     }
 
     #[tool(
@@ -325,27 +387,39 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Voortgang gewijzigd",
-            move |this, run, args| async move {
-                let nummer = this.offerte_nummer(&run, args.offerte_id).await?;
-                this.offerte_entry(&run, "offertevoortgang", args.offerte_id, args.id)
-                    .await?;
-                let now = this
-                    .fetch(
-                        &run,
-                        &format!("offertevoortgang/getordefault/{}", args.id),
-                        Vec::new(),
-                    )
-                    .await?;
-                let soorten = this
-                    .fetch(&run, "voortgangsoort/selectlist", Vec::new())
-                    .await?;
-                let built = voortgang_gewijzigd(&args, &now, &nummer, &soorten)?;
-                this.approve(&run, TOOL, &built, false).await?;
+            Self::plan_offerte_voortgang_wijzigen,
+        )
+        .await
+    }
+
+    /// What `offerte_voortgang_wijzigen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_offerte_voortgang_wijzigen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: OfferteVoortgangWijzigenArgs,
+    ) -> Result<Plan, Halt> {
+        let nummer = this.offerte_nummer(&run, args.offerte_id).await?;
+        this.offerte_entry(&run, "offertevoortgang", args.offerte_id, args.id)
+            .await?;
+        let now = this
+            .fetch(
+                &run,
+                &format!("offertevoortgang/getordefault/{}", args.id),
+                Vec::new(),
+            )
+            .await?;
+        let soorten = this
+            .fetch(&run, "voortgangsoort/selectlist", Vec::new())
+            .await?;
+        let built = voortgang_gewijzigd(&args, &now, &nummer, &soorten)?;
+        Ok(Plan::new(
+            built,
+            false,
+            move |this, run, built| async move {
                 this.change_done(&run, "PUT", "offertevoortgang", Some(&built.body))
                     .await
             },
-        )
-        .await
+        ))
     }
 
     #[tool(
@@ -364,23 +438,58 @@ impl EbMcp {
     ) -> Result<CallToolResult, McpError> {
         const TOOL: &str = "offerte_voortgang_verwijderen";
         let account = args.account.clone();
-        self.write_tool(&context, TOOL, account.as_deref(), args, "Voortgang verwijderd", move |this, run, args| async move {
-            let nummer = this.offerte_nummer(&run, args.offerte_id).await?;
-            this.offerte_entry(&run, "offertevoortgang", args.offerte_id, args.id).await?;
-            let now = this.fetch(&run, &format!("offertevoortgang/getordefault/{}", args.id), Vec::new()).await?;
-            let built = Built {
-                body: Value::Null,
-                title: format!("Voortgang van offerte {nummer} verwijderen"),
-                lines: vec![
-                    line("Offerte", &nummer),
-                    line("Voortgang", known(s(&now, "onderwerp"))),
-                    line("Gevolg", "de regel verdwijnt uit de voortgang van de offerte; niet terug te draaien"),
-                ],
-            };
-            this.approve(&run, TOOL, &built, true).await?;
-            this.change_done(&run, "DELETE", &format!("offertevoortgang/{}", args.id), None).await
-        })
+        self.write_tool(
+            &context,
+            TOOL,
+            account.as_deref(),
+            args,
+            "Voortgang verwijderd",
+            Self::plan_offerte_voortgang_verwijderen,
+        )
         .await
+    }
+
+    /// What `offerte_voortgang_verwijderen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_offerte_voortgang_verwijderen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: OfferteItemArgs,
+    ) -> Result<Plan, Halt> {
+        let nummer = this.offerte_nummer(&run, args.offerte_id).await?;
+        this.offerte_entry(&run, "offertevoortgang", args.offerte_id, args.id)
+            .await?;
+        let now = this
+            .fetch(
+                &run,
+                &format!("offertevoortgang/getordefault/{}", args.id),
+                Vec::new(),
+            )
+            .await?;
+        let built = Built {
+            body: Value::Null,
+            title: format!("Voortgang van offerte {nummer} verwijderen"),
+            lines: vec![
+                line("Offerte", &nummer),
+                line("Voortgang", known(s(&now, "onderwerp"))),
+                line(
+                    "Gevolg",
+                    "de regel verdwijnt uit de voortgang van de offerte; niet terug te draaien",
+                ),
+            ],
+        };
+        Ok(Plan::new(
+            built,
+            true,
+            move |this, run, _built| async move {
+                this.change_done(
+                    &run,
+                    "DELETE",
+                    &format!("offertevoortgang/{}", args.id),
+                    None,
+                )
+                .await
+            },
+        ))
     }
 
     #[tool(
@@ -435,21 +544,33 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Afspraak toegevoegd; data.id is het id",
-            move |this, run, args| async move {
-                let nummer = this.offerte_nummer(&run, args.offerte_id).await?;
-                let users = this.fetch(&run, "user/selectlist", Vec::new()).await?;
-                // The signed-in user is only the default; `user` need not carry an id (the capture has none).
-                let ingelogd = match args.medewerker_id {
-                    Some(_) => None,
-                    None => id_of(&this.fetch(&run, "user", Vec::new()).await?, "id"),
-                };
-                let built = agenda_nieuw(&args, &nummer, &users, ingelogd)?;
-                this.approve(&run, TOOL, &built, false).await?;
+            Self::plan_offerte_agenda_toevoegen,
+        )
+        .await
+    }
+
+    /// What `offerte_agenda_toevoegen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_offerte_agenda_toevoegen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: OfferteAgendaToevoegenArgs,
+    ) -> Result<Plan, Halt> {
+        let nummer = this.offerte_nummer(&run, args.offerte_id).await?;
+        let users = this.fetch(&run, "user/selectlist", Vec::new()).await?;
+        // The signed-in user is only the default; `user` need not carry an id (the capture has none).
+        let ingelogd = match args.medewerker_id {
+            Some(_) => None,
+            None => id_of(&this.fetch(&run, "user", Vec::new()).await?, "id"),
+        };
+        let built = agenda_nieuw(&args, &nummer, &users, ingelogd)?;
+        Ok(Plan::new(
+            built,
+            false,
+            move |this, run, built| async move {
                 this.change(&run, "POST", "offerteagenda", Some(&built.body))
                     .await
             },
-        )
-        .await
+        ))
     }
 
     #[tool(
@@ -474,25 +595,37 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Afspraak gewijzigd",
-            move |this, run, args| async move {
-                let nummer = this.offerte_nummer(&run, args.offerte_id).await?;
-                this.offerte_entry(&run, "offerteagenda", args.offerte_id, args.id)
-                    .await?;
-                let now = this
-                    .fetch(
-                        &run,
-                        &format!("offerteagenda/getordefault/{}", args.id),
-                        Vec::new(),
-                    )
-                    .await?;
-                let users = this.fetch(&run, "user/selectlist", Vec::new()).await?;
-                let built = agenda_gewijzigd(&args, &now, &nummer, &users)?;
-                this.approve(&run, TOOL, &built, false).await?;
+            Self::plan_offerte_agenda_wijzigen,
+        )
+        .await
+    }
+
+    /// What `offerte_agenda_wijzigen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_offerte_agenda_wijzigen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: OfferteAgendaWijzigenArgs,
+    ) -> Result<Plan, Halt> {
+        let nummer = this.offerte_nummer(&run, args.offerte_id).await?;
+        this.offerte_entry(&run, "offerteagenda", args.offerte_id, args.id)
+            .await?;
+        let now = this
+            .fetch(
+                &run,
+                &format!("offerteagenda/getordefault/{}", args.id),
+                Vec::new(),
+            )
+            .await?;
+        let users = this.fetch(&run, "user/selectlist", Vec::new()).await?;
+        let built = agenda_gewijzigd(&args, &now, &nummer, &users)?;
+        Ok(Plan::new(
+            built,
+            false,
+            move |this, run, built| async move {
                 this.change_done(&run, "PUT", "offerteagenda", Some(&built.body))
                     .await
             },
-        )
-        .await
+        ))
     }
 
     #[tool(
@@ -511,24 +644,63 @@ impl EbMcp {
     ) -> Result<CallToolResult, McpError> {
         const TOOL: &str = "offerte_agenda_verwijderen";
         let account = args.account.clone();
-        self.write_tool(&context, TOOL, account.as_deref(), args, "Afspraak verwijderd", move |this, run, args| async move {
-            let nummer = this.offerte_nummer(&run, args.offerte_id).await?;
-            this.offerte_entry(&run, "offerteagenda", args.offerte_id, args.id).await?;
-            let now = this.fetch(&run, &format!("offerteagenda/getordefault/{}", args.id), Vec::new()).await?;
-            let built = Built {
-                body: Value::Null,
-                title: format!("Afspraak bij offerte {nummer} verwijderen"),
-                lines: vec![
-                    line("Offerte", &nummer),
-                    line("Afspraak", known(s(&now, "onderwerp"))),
-                    line("Op", known(s(&now, "datum").replace('T', " ").chars().take(16).collect())),
-                    line("Gevolg", "de afspraak verdwijnt uit de agenda van de offerte; niet terug te draaien"),
-                ],
-            };
-            this.approve(&run, TOOL, &built, true).await?;
-            this.change_done(&run, "DELETE", &format!("offerteagenda/{}", args.id), None).await
-        })
+        self.write_tool(
+            &context,
+            TOOL,
+            account.as_deref(),
+            args,
+            "Afspraak verwijderd",
+            Self::plan_offerte_agenda_verwijderen,
+        )
         .await
+    }
+
+    /// What `offerte_agenda_verwijderen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_offerte_agenda_verwijderen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: OfferteItemArgs,
+    ) -> Result<Plan, Halt> {
+        let nummer = this.offerte_nummer(&run, args.offerte_id).await?;
+        this.offerte_entry(&run, "offerteagenda", args.offerte_id, args.id)
+            .await?;
+        let now = this
+            .fetch(
+                &run,
+                &format!("offerteagenda/getordefault/{}", args.id),
+                Vec::new(),
+            )
+            .await?;
+        let built = Built {
+            body: Value::Null,
+            title: format!("Afspraak bij offerte {nummer} verwijderen"),
+            lines: vec![
+                line("Offerte", &nummer),
+                line("Afspraak", known(s(&now, "onderwerp"))),
+                line(
+                    "Op",
+                    known(
+                        s(&now, "datum")
+                            .replace('T', " ")
+                            .chars()
+                            .take(16)
+                            .collect(),
+                    ),
+                ),
+                line(
+                    "Gevolg",
+                    "de afspraak verdwijnt uit de agenda van de offerte; niet terug te draaien",
+                ),
+            ],
+        };
+        Ok(Plan::new(
+            built,
+            true,
+            move |this, run, _built| async move {
+                this.change_done(&run, "DELETE", &format!("offerteagenda/{}", args.id), None)
+                    .await
+            },
+        ))
     }
 
     #[tool(
@@ -548,57 +720,100 @@ impl EbMcp {
     ) -> Result<CallToolResult, McpError> {
         const TOOL: &str = "incassobestand_maken";
         let account = args.account.clone();
-        self.write_tool(&context, TOOL, account.as_deref(), args, "Incassobestand gemaakt; data.pad is waar het staat", move |this, run, args| async move {
-            // The folder is checked before anything is asked, so a wrong one never costs a made file.
-            let dir = download_dir(args.map.as_deref())?;
-            let vandaag = today();
-            let uitvoer = match args.uitvoerdatum.as_deref() {
-                Some(datum) => parse_date(datum)?,
-                None => next_day(vandaag),
-            };
-            let admin = this.fetch(&run, "administratie/incassoinfo", Vec::new()).await?;
-            let info = this.fetch(&run, "factuur/incassoinfo", Vec::new()).await?;
-            let facturen = named_rows(this.fetch(&run, "factuur/machtiginggrid", grid(Some(MAX_ROWS), None)?).await?);
-            let (built, query, lijst) = incasso_plan(uitvoer, vandaag, &admin, &info, &facturen)?;
-            this.approve(&run, TOOL, &built, true).await?;
-            // The file takes every invoice ready at the moment it is made, and the approval may have waited for
-            // hours: the list must still be the one the user saw.
-            let info = this.fetch(&run, "factuur/incassoinfo", Vec::new()).await?;
-            let facturen = named_rows(this.fetch(&run, "factuur/machtiginggrid", grid(Some(MAX_ROWS), None)?).await?);
-            incasso_zelfde(&lijst, &info, &facturen)?;
-            let made = match this.change_query(&run, "GET", "incassobestand/create", &query, None).await {
-                Ok(made) => made,
-                Err(Halt::Error(e) | Halt::Refused(e)) if certainly_not_done(&e) => {
-                    return Err(Halt::Error(format!("e-Boekhouden heeft het incassobestand niet gemaakt: {e}")));
-                }
-                Err(Halt::Error(e) | Halt::Refused(e)) => {
-                    return Err(Halt::Error(format!(
-                        "Of het incassobestand is gemaakt, is niet zeker ({e}). Kijk in e-Boekhouden onder Facturen > Incassobestand > Oude incassobestanden voordat je het opnieuw probeert."
-                    )));
-                }
-            };
-            let name = made.as_str().unwrap_or_default().to_owned();
-            // From here the file exists at e-Boekhouden: whatever happens with the download, the change is done.
-            let manual = "Download het in e-Boekhouden onder Facturen > Incassobestand > Oude incassobestanden.";
-            let Some(safe) = safe_file_name(&name) else {
-                return Ok(json!({"gemaakt": true, "bestand": name, "let_op": format!("e-Boekhouden maakte het bestand, maar gaf er geen bruikbare naam bij. {manual}")}));
-            };
-            let (call, file) = this
-                .state
-                .api_download(run.account.id, &format!("incassobestand/download/{safe}"), Some(run.id), &run.client)
-                .await;
-            match file {
-                Some((bytes, _)) if call.ok() => match write_new(&dir, safe, &bytes) {
-                    Ok(target) => Ok(json!({"gemaakt": true, "bestand": safe, "pad": target.to_string_lossy(), "bytes": bytes.len()})),
-                    Err(e) => Ok(json!({"gemaakt": true, "bestand": safe, "let_op": format!("Het bestand is niet op te slaan in {}: {e}. {manual}", dir.display())})),
-                },
-                _ => Ok(json!({"gemaakt": true, "bestand": safe, "let_op": format!(
-                    "e-Boekhouden maakte het bestand, maar EB MCP kon het niet ophalen ({}). {manual}",
-                    call.error.unwrap_or_else(|| format!("status {}", call.status))
-                )})),
-            }
-        })
+        self.write_tool(
+            &context,
+            TOOL,
+            account.as_deref(),
+            args,
+            "Incassobestand gemaakt; data.pad is waar het staat",
+            Self::plan_incassobestand_maken,
+        )
         .await
+    }
+
+    /// What `incassobestand_maken` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_incassobestand_maken(
+        this: Lezer,
+        run: Arc<Run>,
+        args: IncassobestandArgs,
+    ) -> Result<Plan, Halt> {
+        // The folder is checked before anything is asked, so a wrong one never costs a made file.
+        let dir = download_dir(args.map.as_deref())?;
+        let vandaag = today();
+        let uitvoer = match args.uitvoerdatum.as_deref() {
+            Some(datum) => parse_date(datum)?,
+            None => next_day(vandaag),
+        };
+        let admin = this
+            .fetch(&run, "administratie/incassoinfo", Vec::new())
+            .await?;
+        let info = this.fetch(&run, "factuur/incassoinfo", Vec::new()).await?;
+        let facturen = named_rows(
+            this.fetch(&run, "factuur/machtiginggrid", grid(Some(MAX_ROWS), None)?)
+                .await?,
+        );
+        let (built, query, lijst) = incasso_plan(uitvoer, vandaag, &admin, &info, &facturen)?;
+        Ok(Plan::new(
+            built,
+            true,
+            move |this, run, _built| async move {
+                // The file takes every invoice ready at the moment it is made, and the approval may have waited for
+                // hours: the list must still be the one the user saw.
+                let info = this.fetch(&run, "factuur/incassoinfo", Vec::new()).await?;
+                let facturen = named_rows(
+                    this.fetch(&run, "factuur/machtiginggrid", grid(Some(MAX_ROWS), None)?)
+                        .await?,
+                );
+                incasso_zelfde(&lijst, &info, &facturen)?;
+                let made = match this
+                    .change_query(&run, "GET", "incassobestand/create", &query, None)
+                    .await
+                {
+                    Ok(made) => made,
+                    Err(Halt::Error(e) | Halt::Refused(e)) if certainly_not_done(&e) => {
+                        return Err(Halt::Error(format!(
+                            "e-Boekhouden heeft het incassobestand niet gemaakt: {e}"
+                        )));
+                    }
+                    Err(Halt::Error(e) | Halt::Refused(e)) => {
+                        return Err(Halt::Error(format!(
+                            "Of het incassobestand is gemaakt, is niet zeker ({e}). Kijk in e-Boekhouden onder Facturen > Incassobestand > Oude incassobestanden voordat je het opnieuw probeert."
+                        )));
+                    }
+                };
+                let name = made.as_str().unwrap_or_default().to_owned();
+                // From here the file exists at e-Boekhouden: whatever happens with the download, the change is done.
+                let manual = "Download het in e-Boekhouden onder Facturen > Incassobestand > Oude incassobestanden.";
+                let Some(safe) = safe_file_name(&name) else {
+                    return Ok(
+                        json!({"gemaakt": true, "bestand": name, "let_op": format!("e-Boekhouden maakte het bestand, maar gaf er geen bruikbare naam bij. {manual}")}),
+                    );
+                };
+                let (call, file) = this
+                    .state
+                    .api_download(
+                        run.account.id,
+                        &format!("incassobestand/download/{safe}"),
+                        Some(run.id),
+                        &run.client,
+                    )
+                    .await;
+                match file {
+                    Some((bytes, _)) if call.ok() => match write_new(&dir, safe, &bytes) {
+                        Ok(target) => Ok(
+                            json!({"gemaakt": true, "bestand": safe, "pad": target.to_string_lossy(), "bytes": bytes.len()}),
+                        ),
+                        Err(e) => Ok(
+                            json!({"gemaakt": true, "bestand": safe, "let_op": format!("Het bestand is niet op te slaan in {}: {e}. {manual}", dir.display())}),
+                        ),
+                    },
+                    _ => Ok(json!({"gemaakt": true, "bestand": safe, "let_op": format!(
+                        "e-Boekhouden maakte het bestand, maar EB MCP kon het niet ophalen ({}). {manual}",
+                        call.error.unwrap_or_else(|| format!("status {}", call.status))
+                    )})),
+                }
+            },
+        ))
     }
 
     #[tool(
@@ -618,36 +833,75 @@ impl EbMcp {
     ) -> Result<CallToolResult, McpError> {
         const TOOL: &str = "peppol_versturen";
         let account = args.account.clone();
-        self.write_tool(&context, TOOL, account.as_deref(), args, "Factuur verstuurd via Peppol", move |this, run, args| async move {
-            // As the web app: only an administration on Peppol looks at Peppol sendings (`peppol/getpeppolaccount`).
-            // It answers the account, or nothing (null or an empty body) when there is none.
-            let call = this.state.api_get(run.account.id, "peppol/getpeppolaccount", &[], Some(run.id), &run.client).await;
-            if !call.ok() {
-                return Err(Halt::Error(call.error.unwrap_or_else(|| format!("e-Boekhouden gaf {} op peppol/getpeppolaccount", call.status))));
-            }
-            if !call.json.as_ref().is_some_and(Value::is_object) {
-                return Err(Halt::Error(
+        self.write_tool(
+            &context,
+            TOOL,
+            account.as_deref(),
+            args,
+            "Factuur verstuurd via Peppol",
+            Self::plan_peppol_versturen,
+        )
+        .await
+    }
+
+    /// What `peppol_versturen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_peppol_versturen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: PeppolVersturenArgs,
+    ) -> Result<Plan, Halt> {
+        // As the web app: only an administration on Peppol looks at Peppol sendings (`peppol/getpeppolaccount`).
+        // It answers the account, or nothing (null or an empty body) when there is none.
+        let call = this.lees(&run, "peppol/getpeppolaccount", &[]).await;
+        if !call.ok() {
+            return Err(Halt::Error(call.error.unwrap_or_else(|| {
+                format!(
+                    "e-Boekhouden gaf {} op peppol/getpeppolaccount",
+                    call.status
+                )
+            })));
+        }
+        if !call.json.as_ref().is_some_and(Value::is_object) {
+            return Err(Halt::Error(
                     "Deze administratie is niet op Peppol aangesloten; koppel eerst een Peppol-account in e-Boekhouden onder Beheer > Koppelingen".into(),
                 ));
-            }
-            let factuur = this.fetch(&run, &format!("factuur/{}", args.id), Vec::new()).await?;
-            let relatie_id = id_of(&factuur, "relatieId").unwrap_or(0);
-            let relatie = this.fetch(&run, &format!("relatie/{relatie_id}"), Vec::new()).await?;
-            let verstuurd = this.fetch(&run, &format!("factuur/haspeppolverzending/{}", args.id), Vec::new()).await?;
-            let built = peppol_plan(args.id, &factuur, &relatie, &verstuurd)?;
-            this.approve(&run, TOOL, &built, true).await?;
+        }
+        let factuur = this
+            .fetch(&run, &format!("factuur/{}", args.id), Vec::new())
+            .await?;
+        let relatie_id = id_of(&factuur, "relatieId").unwrap_or(0);
+        let relatie = this
+            .fetch(&run, &format!("relatie/{relatie_id}"), Vec::new())
+            .await?;
+        let verstuurd = this
+            .fetch(
+                &run,
+                &format!("factuur/haspeppolverzending/{}", args.id),
+                Vec::new(),
+            )
+            .await?;
+        let built = peppol_plan(args.id, &factuur, &relatie, &verstuurd)?;
+        Ok(Plan::new(built, true, move |this, run, built| async move {
             // An invoice goes over Peppol once: it may have gone while the approval waited.
-            let verstuurd = this.fetch(&run, &format!("factuur/haspeppolverzending/{}", args.id), Vec::new()).await?;
+            let verstuurd = this
+                .fetch(
+                    &run,
+                    &format!("factuur/haspeppolverzending/{}", args.id),
+                    Vec::new(),
+                )
+                .await?;
             if verstuurd.as_bool() != Some(false) {
                 return Err(Halt::Error(format!(
                     "Factuur {} is niet verstuurd: hij is intussen al via Peppol verstuurd, of e-Boekhouden zegt dat niet duidelijk ({verstuurd}).",
                     s(&factuur, "nummer")
                 )));
             }
-            this.change(&run, "POST", "peppol/send", Some(&built.body)).await?;
-            Ok(json!({"factuur": s(&factuur, "nummer"), "verstuurd_via": "Peppol", "aan": s(&relatie, "bedrijf")}))
-        })
-        .await
+            this.change(&run, "POST", "peppol/send", Some(&built.body))
+                .await?;
+            Ok(
+                json!({"factuur": s(&factuur, "nummer"), "verstuurd_via": "Peppol", "aan": s(&relatie, "bedrijf")}),
+            )
+        }))
     }
 
     #[tool(
@@ -667,46 +921,99 @@ impl EbMcp {
     ) -> Result<CallToolResult, McpError> {
         const TOOL: &str = "facturen_mailen";
         let account = args.account.clone();
-        self.write_tool(&context, TOOL, account.as_deref(), args, "Facturen verstuurd per e-mail", move |this, run, args| async move {
-            check_ids(&args.ids)?;
-            own_text_without_codes(given(&args.onderwerp).as_deref(), given(&args.bericht).as_deref())?;
-            if let Some(id) = args.sjabloon_id {
-                for_invoices(&this.fetch(&run, "emailsjabloonab/forfactuur", Vec::new()).await?, id)?;
+        self.write_tool(
+            &context,
+            TOOL,
+            account.as_deref(),
+            args,
+            "Facturen verstuurd per e-mail",
+            Self::plan_facturen_mailen,
+        )
+        .await
+    }
+
+    /// What `facturen_mailen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_facturen_mailen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: FacturenMailenArgs,
+    ) -> Result<Plan, Halt> {
+        check_ids(&args.ids)?;
+        own_text_without_codes(
+            given(&args.onderwerp).as_deref(),
+            given(&args.bericht).as_deref(),
+        )?;
+        if let Some(id) = args.sjabloon_id {
+            for_invoices(
+                &this
+                    .fetch(&run, "emailsjabloonab/forfactuur", Vec::new())
+                    .await?,
+                id,
+            )?;
+        }
+        let user = this.fetch(&run, "user", Vec::new()).await?;
+        let eigen = EigenMail {
+            onderwerp: &args.onderwerp,
+            bericht: &args.bericht,
+            cc: &args.cc,
+            bcc: &args.bcc,
+        };
+        let mut relaties: std::collections::BTreeMap<u64, Value> =
+            std::collections::BTreeMap::new();
+        let mut ontvangers = Vec::new();
+        let mut zonder = Vec::new();
+        for id in &args.ids {
+            let factuur = this
+                .fetch(&run, &format!("factuur/{id}"), Vec::new())
+                .await?;
+            let nummer = s(&factuur, "nummer");
+            let relatie_id = id_of(&factuur, "relatieId").unwrap_or(0);
+            if let std::collections::btree_map::Entry::Vacant(slot) = relaties.entry(relatie_id) {
+                slot.insert(
+                    this.fetch(&run, &format!("relatie/{relatie_id}"), Vec::new())
+                        .await?,
+                );
             }
-            let user = this.fetch(&run, "user", Vec::new()).await?;
-            let eigen = EigenMail { onderwerp: &args.onderwerp, bericht: &args.bericht, cc: &args.cc, bcc: &args.bcc };
-            let mut relaties: std::collections::BTreeMap<u64, Value> = std::collections::BTreeMap::new();
-            let mut ontvangers = Vec::new();
-            let mut zonder = Vec::new();
-            for id in &args.ids {
-                let factuur = this.fetch(&run, &format!("factuur/{id}"), Vec::new()).await?;
-                let nummer = s(&factuur, "nummer");
-                let relatie_id = id_of(&factuur, "relatieId").unwrap_or(0);
-                if let std::collections::btree_map::Entry::Vacant(slot) = relaties.entry(relatie_id) {
-                    slot.insert(this.fetch(&run, &format!("relatie/{relatie_id}"), Vec::new()).await?);
-                }
-                let relatie = &relaties[&relatie_id];
-                let Some(aan) = factuur_adres(relatie) else {
-                    zonder.push(format!("{nummer} ({})", known(s(relatie, "bedrijf"))));
-                    continue;
-                };
-                // The template's text as e-Boekhouden fills it for this invoice: what is shown is what is sent.
-                let filled = match args.sjabloon_id {
-                    Some(sjabloon) => Some(this.fetch(&run, &format!("factuur/maildata/{sjabloon}/{id}"), Vec::new()).await?),
-                    None => None,
-                };
-                let mail = factuur_mail(&eigen, filled.as_ref(), &aan, &user, run.account.administration.as_deref())
-                    .map_err(|e| Halt::Error(format!("Factuur {nummer}: {e}")))?;
-                ontvangers.push(Ontvanger { factuur_id: *id, nummer, relatie: known(s(relatie, "bedrijf")), mail });
-            }
-            if !zonder.is_empty() {
-                return Err(Halt::Error(format!(
-                    "De relatie van deze facturen heeft geen e-mailadres: {}. Laat ze weg, of mail ze los met factuur_mailen en een ontvanger.",
-                    zonder.join(", ")
-                )));
-            }
-            let built = facturen_mail_built(&ontvangers, args.ubl.unwrap_or(false));
-            this.approve(&run, TOOL, &built, true).await?;
+            let relatie = &relaties[&relatie_id];
+            let Some(aan) = factuur_adres(relatie) else {
+                zonder.push(format!("{nummer} ({})", known(s(relatie, "bedrijf"))));
+                continue;
+            };
+            // The template's text as e-Boekhouden fills it for this invoice: what is shown is what is sent.
+            let filled = match args.sjabloon_id {
+                Some(sjabloon) => Some(
+                    this.fetch(
+                        &run,
+                        &format!("factuur/maildata/{sjabloon}/{id}"),
+                        Vec::new(),
+                    )
+                    .await?,
+                ),
+                None => None,
+            };
+            let mail = factuur_mail(
+                &eigen,
+                filled.as_ref(),
+                &aan,
+                &user,
+                run.account.administration.as_deref(),
+            )
+            .map_err(|e| Halt::Error(format!("Factuur {nummer}: {e}")))?;
+            ontvangers.push(Ontvanger {
+                factuur_id: *id,
+                nummer,
+                relatie: known(s(relatie, "bedrijf")),
+                mail,
+            });
+        }
+        if !zonder.is_empty() {
+            return Err(Halt::Error(format!(
+                "De relatie van deze facturen heeft geen e-mailadres: {}. Laat ze weg, of mail ze los met factuur_mailen en een ontvanger.",
+                zonder.join(", ")
+            )));
+        }
+        let built = facturen_mail_built(&ontvangers, args.ubl.unwrap_or(false));
+        Ok(Plan::new(built, true, move |this, run, built| async move {
             for (at, mail) in rows(&built.body["mails"]).iter().enumerate() {
                 let stopped = match this.change(&run, "POST", "factuur/mail", Some(mail)).await {
                     // e-Boekhouden answered and said it did not send: certain.
@@ -718,12 +1025,18 @@ impl EbMcp {
                     }
                 };
                 if let Some((why, certain)) = stopped {
-                    return Err(Halt::Error(bulk_mail_stopped(&ontvangers, at, &why, certain)));
+                    return Err(Halt::Error(bulk_mail_stopped(
+                        &ontvangers,
+                        at,
+                        &why,
+                        certain,
+                    )));
                 }
             }
-            Ok(json!({"verstuurd": ontvangers.iter().map(|o| json!({"factuur": o.nummer, "aan": o.mail.aan})).collect::<Vec<_>>()}))
-        })
-        .await
+            Ok(
+                json!({"verstuurd": ontvangers.iter().map(|o| json!({"factuur": o.nummer, "aan": o.mail.aan})).collect::<Vec<_>>()}),
+            )
+        }))
     }
 
     #[tool(
@@ -798,27 +1111,61 @@ impl EbMcp {
     ) -> Result<CallToolResult, McpError> {
         const TOOL: &str = "archief_ontkoppelen";
         let account = args.account.clone();
-        self.write_tool(&context, TOOL, account.as_deref(), args, "Bestand ontkoppeld; het staat nog in het archief", move |this, run, args| async move {
-            let file = this.fetch(&run, &format!("folder/{}", args.bestand_id), Vec::new()).await?;
-            let naam = filled(&file, "naam").unwrap_or_else(|| "bestand".to_owned());
-            if s(&file, "soort") != "F" {
-                return Err(Halt::Error(format!("{naam} is een map, geen bestand")));
-            }
-            let links = this.fetch(&run, &format!("folder/{}/koppel", args.bestand_id), Vec::new()).await?;
-            let (built, ids, danger) = ontkoppel_plan(&naam, &links, args.mutatie_nr, args.alles.unwrap_or(false))?;
-            this.approve(&run, TOOL, &built, danger).await?;
-            for (n, id) in ids.iter().enumerate() {
-                if let Err(Halt::Error(e) | Halt::Refused(e)) = this.change_done(&run, "DELETE", &format!("folderkoppel/{id}"), None).await {
-                    return Err(Halt::Error(if n == 0 {
-                        e
-                    } else {
-                        format!("{n} van de {} koppelingen zijn losgemaakt, daarna ging het mis: {e}", ids.len())
-                    }));
-                }
-            }
-            Ok(json!({"bestand": naam, "losgemaakt": ids.len()}))
-        })
+        self.write_tool(
+            &context,
+            TOOL,
+            account.as_deref(),
+            args,
+            "Bestand ontkoppeld; het staat nog in het archief",
+            Self::plan_archief_ontkoppelen,
+        )
         .await
+    }
+
+    /// What `archief_ontkoppelen` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_archief_ontkoppelen(
+        this: Lezer,
+        run: Arc<Run>,
+        args: ArchiefOntkoppelenArgs,
+    ) -> Result<Plan, Halt> {
+        let file = this
+            .fetch(&run, &format!("folder/{}", args.bestand_id), Vec::new())
+            .await?;
+        let naam = filled(&file, "naam").unwrap_or_else(|| "bestand".to_owned());
+        if s(&file, "soort") != "F" {
+            return Err(Halt::Error(format!("{naam} is een map, geen bestand")));
+        }
+        let links = this
+            .fetch(
+                &run,
+                &format!("folder/{}/koppel", args.bestand_id),
+                Vec::new(),
+            )
+            .await?;
+        let (built, ids, danger) =
+            ontkoppel_plan(&naam, &links, args.mutatie_nr, args.alles.unwrap_or(false))?;
+        Ok(Plan::new(
+            built,
+            danger,
+            move |this, run, _built| async move {
+                for (n, id) in ids.iter().enumerate() {
+                    if let Err(Halt::Error(e) | Halt::Refused(e)) = this
+                        .change_done(&run, "DELETE", &format!("folderkoppel/{id}"), None)
+                        .await
+                    {
+                        return Err(Halt::Error(if n == 0 {
+                            e
+                        } else {
+                            format!(
+                                "{n} van de {} koppelingen zijn losgemaakt, daarna ging het mis: {e}",
+                                ids.len()
+                            )
+                        }));
+                    }
+                }
+                Ok(json!({"bestand": naam, "losgemaakt": ids.len()}))
+            },
+        ))
     }
 
     #[tool(

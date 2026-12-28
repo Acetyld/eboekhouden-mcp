@@ -58,7 +58,9 @@ impl EbMcp {
     pub(super) fn artikelen_router() -> ToolRouter<Self> {
         Self::artikelen_producten_router() + Self::artikelen_standaardfacturen_router()
     }
+}
 
+impl Lezer {
     /// Whether the administration charges btw (`btwinfo/btwplichtig`), which the product and invoice forms
     /// ask before they offer btw codes and prices incl. btw.
     async fn artikelen_btwplichtig(&self, run: &Run) -> Result<bool, String> {
@@ -85,10 +87,7 @@ impl EbMcp {
         path: &str,
         query: &[(String, String)],
     ) -> Result<Option<Value>, String> {
-        let call = self
-            .state
-            .api_get(run.account.id, path, query, Some(run.id), &run.client)
-            .await;
+        let call = self.lees(run, path, query).await;
         if call.ok() {
             return Ok(call.json.filter(|json| !json.is_null()));
         }

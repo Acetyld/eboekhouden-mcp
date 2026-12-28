@@ -62,7 +62,9 @@ impl EbMcp {
     pub(super) fn inrichting_router() -> ToolRouter<Self> {
         Self::importregels_router() + Self::vaste_activa_router() + Self::beginbalans_router()
     }
+}
 
+impl Lezer {
     /// A pick list of grootboekrekeningen, as the screens load it (`grootboekrekening/search?...`,
     /// `grootboekrekening/selectlist/..`): the active ones only.
     async fn keuzelijst(

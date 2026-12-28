@@ -1307,6 +1307,24 @@ fn betalingen_passen(betalingen: &[Betaling], open: &[OpenPost]) -> Result<Vec<S
     Ok(left)
 }
 
+/// The lines of a record as it becomes, each with what that line is now when it differs. What the record has now
+/// and no longer has afterwards goes on the card of `akkoord` beside them (`stand::verdwijnt`).
+fn met_oud(nieuw: Vec<Line>, nu: &[Line]) -> Vec<Line> {
+    for oud in nu {
+        if !nieuw.iter().any(|l| l.label == oud.label) {
+            crate::stand::verdwijnt(&oud.label, &oud.value);
+        }
+    }
+    nieuw
+        .into_iter()
+        .map(|l| match nu.iter().find(|oud| oud.label == l.label) {
+            Some(oud) if oud.value == l.value => l,
+            Some(oud) => l.was(&oud.value),
+            None => l.was(""),
+        })
+        .collect()
+}
+
 pub fn mutatie_gewijzigd(
     args: &MutatieWijzigenArgs,
     model: &Value,
@@ -1386,7 +1404,10 @@ pub fn mutatie_gewijzigd(
     if becomes.is_some() {
         lines.push(line("Soort was", before.soort.naam()));
     }
-    lines.extend(mutatie.lines(books, None));
+    lines.extend(met_oud(
+        mutatie.lines(books, None),
+        &before.lines(books, None),
+    ));
     if let Some(to) = becomes {
         for warning in before.soort_warnings(to, books) {
             lines.push(line("Let op", warning));
@@ -1695,11 +1716,76 @@ fn changed_item(
             edit.id
         ));
     }
+    let item = Value::Object(item);
     let shown = line(
         &format!("Regel {place} wordt"),
         format!("{was}: {}", says.join(", ")),
+    )
+    .van_naar(
+        regel_tekst(now, in_ex, books),
+        regel_tekst(&item, in_ex, books),
     );
-    Ok((Value::Object(item), shown))
+    Ok((item, shown))
+}
+
+/// One line of an invoice, a subscription or a quote as it stands at e-Boekhouden, in words.
+fn regel_tekst(item: &Value, in_ex: InEx, books: &Books) -> String {
+    let text = |key: &str| item.get(key).and_then(Value::as_str).unwrap_or_default();
+    let number = |key: &str| item.get(key).and_then(Value::as_f64);
+    let (key, btw) = match in_ex {
+        InEx::Excl => ("prijsExcl", "excl. btw"),
+        InEx::Incl => ("prijsIncl", "incl. btw"),
+    };
+    let mut out = format!(
+        "{} x {}: {} per stuk {btw}",
+        number("aantal")
+            .unwrap_or(0.0)
+            .to_string()
+            .replace('.', ","),
+        text("omschrijving"),
+        number(key)
+            .map(euro)
+            .unwrap_or_else(|| "prijs onbekend".into()),
+    );
+    let code = if text("btw").is_empty() {
+        text("btwCode")
+    } else {
+        text("btw")
+    };
+    if !code.is_empty() {
+        let naam = books.btw(code).map(|b| b.naam.clone());
+        out.push_str(&format!(", {}", naam.unwrap_or_else(|_| code.to_owned())));
+    }
+    if let Some(id) = item.get("grootboekId").and_then(Value::as_u64) {
+        out.push_str(&format!(", op {}", books.label(id)));
+    }
+    if !text("code").is_empty() {
+        out.push_str(&format!(", productcode {}", text("code")));
+    }
+    for (key, naam) in [("artikelId", "product"), ("eenheidId", "eenheid")] {
+        if let Some(id) = item.get(key).and_then(Value::as_u64).filter(|id| *id > 0) {
+            out.push_str(&format!(", {naam} {id}"));
+        }
+    }
+    if let Some(korting) = number("korting").filter(|k| *k != 0.0) {
+        let perc = item.get("kortingIsPerc").and_then(Value::as_bool) == Some(true);
+        out.push_str(&format!(
+            ", korting {}{}",
+            euro(korting),
+            if perc { "%" } else { "" }
+        ));
+    }
+    out
+}
+
+/// Tells the card of `akkoord` which lines go when all of them are replaced.
+fn regels_verdwijnen(items: &Value, in_ex: InEx, books: &Books) {
+    for (i, item) in items.as_array().into_iter().flatten().enumerate() {
+        crate::stand::verdwijnt(
+            &format!("Regel {} van nu", i + 1),
+            &regel_tekst(item, in_ex, books),
+        );
+    }
 }
 
 /// The `factuurItems` of an edit and what it shows, or `None` when the edit leaves the lines alone. With
@@ -1722,6 +1808,7 @@ fn regel_changes(
         }
         let in_ex = edit.bedragen.unwrap_or(kept);
         let (new_items, item_lines) = factuur_items(regels, in_ex, zero, books)?;
+        regels_verdwijnen(items, kept, books);
         let mut lines = vec![line("Regels", "alle regels worden vervangen door:")];
         lines.extend(item_lines);
         return Ok(Some((
@@ -1755,16 +1842,19 @@ fn regel_changes(
             return Err(format!("Regel id {id} staat twee keer in de wijziging"));
         }
         let item = &now[at];
-        lines.push(line(
-            &format!("Regel {} vervalt", at + 1),
-            format!(
-                "{} x {}",
-                item.get("aantal").and_then(Value::as_f64).unwrap_or(0.0),
-                item.get("omschrijving")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-            ),
-        ));
+        lines.push(
+            line(
+                &format!("Regel {} vervalt", at + 1),
+                format!(
+                    "{} x {}",
+                    item.get("aantal").and_then(Value::as_f64).unwrap_or(0.0),
+                    item.get("omschrijving")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                ),
+            )
+            .van_naar(regel_tekst(item, kept, books), "vervalt"),
+        );
         delete.push(json!(id));
     }
     let mut update = Vec::new();
@@ -2102,6 +2192,21 @@ fn factuur_kept(now: &Value, kind: &str) -> Result<Map<String, Value>, String> {
 }
 
 /// `sjablonen` is the administration's `factuursjabloon/gridtable`, read only when the tool names a template.
+/// The date of `key` as it is now, for the card of `akkoord`.
+fn datum_nu(now: &Value, key: &str) -> String {
+    now.get(key)
+        .and_then(date_of)
+        .map(dutch)
+        .unwrap_or_default()
+}
+
+fn termijn_nu(now: &Value) -> String {
+    now.get("termijn")
+        .and_then(Value::as_u64)
+        .map(|dagen| format!("{dagen} dagen"))
+        .unwrap_or_default()
+}
+
 pub fn factuur_gewijzigd(
     args: &FactuurWijzigenArgs,
     now: &Value,
@@ -2116,13 +2221,14 @@ pub fn factuur_gewijzigd(
         .unwrap_or_default()
         .to_owned();
     let mut lines = vec![line("Factuur", &old_nummer)];
+    let nu = |key: &str| now.get(key).and_then(Value::as_str).unwrap_or_default();
     let mut changed = false;
     factuur.insert("type".into(), json!("N"));
     factuur.insert("emailSjabloonId".into(), Value::Null);
     let datum = match &args.datum {
         Some(datum) => {
             let datum = parse_date(datum)?;
-            lines.push(line("Datum wordt", dutch(datum)));
+            lines.push(line("Datum wordt", dutch(datum)).was(datum_nu(now, "datum")));
             changed = true;
             datum
         }
@@ -2134,7 +2240,7 @@ pub fn factuur_gewijzigd(
     factuur.insert("datum".into(), date_object(datum));
     let mut body = Map::new();
     if let Some(nummer) = text(&args.nummer).filter(|n| *n != old_nummer) {
-        lines.push(line("Factuurnummer wordt", &nummer));
+        lines.push(line("Factuurnummer wordt", &nummer).was(&old_nummer));
         // The web form sends this along so that the invoice's mutatie and open post follow the new number.
         body.insert(
             "updateRelated".into(),
@@ -2144,17 +2250,17 @@ pub fn factuur_gewijzigd(
         changed = true;
     }
     if let Some(termijn) = args.termijn {
-        lines.push(line("Betalingstermijn wordt", format!("{termijn} dagen")));
+        lines.push(line("Betalingstermijn wordt", format!("{termijn} dagen")).was(termijn_nu(now)));
         factuur.insert("termijn".into(), json!(termijn));
         changed = true;
     }
     if let Some(tekst) = &args.factuurtekst {
-        lines.push(line("Factuurtekst wordt", tekst.trim()));
+        lines.push(line("Factuurtekst wordt", tekst.trim()).was(nu("factuurtekst")));
         factuur.insert("factuurtekst".into(), json!(tekst.trim()));
         changed = true;
     }
     if let Some(kenmerk) = &args.kenmerk {
-        lines.push(line("Kenmerk wordt", kenmerk.trim()));
+        lines.push(line("Kenmerk wordt", kenmerk.trim()).was(nu("kenmerk")));
         factuur.insert("kenmerk".into(), json!(kenmerk.trim()));
         changed = true;
     }
@@ -2166,7 +2272,9 @@ pub fn factuur_gewijzigd(
             let was = old
                 .and_then(|old| factuur_sjabloon_naam(old, sjablonen))
                 .unwrap_or_else(|| "onbekend".to_owned());
-            lines.push(line("Factuursjabloon wordt", format!("{naam} (was {was})")));
+            lines.push(
+                line("Factuursjabloon wordt", format!("{naam} (was {was})")).van_naar(&was, &naam),
+            );
             factuur.insert("sjabloonId".into(), json!(id));
             changed = true;
         }
@@ -2659,6 +2767,7 @@ pub fn offerte_nieuw(
 pub fn offerte_gewijzigd(
     args: &OfferteWijzigenArgs,
     now: &Value,
+    regels_nu: &Value,
     books: &Books,
 ) -> Result<(Built, Option<Vec<Value>>), String> {
     let mut offerte = now
@@ -2675,12 +2784,12 @@ pub fn offerte_gewijzigd(
     if let Some(datum) = &args.datum {
         let datum = parse_date(datum)?;
         offerte.insert("datum".into(), date_object(datum));
-        lines.push(line("Datum wordt", dutch(datum)));
+        lines.push(line("Datum wordt", dutch(datum)).was(datum_nu(now, "datum")));
     }
     if let Some(datum) = &args.vervaldatum {
         let datum = parse_date(datum)?;
         offerte.insert("vervaldatum".into(), date_object(datum));
-        lines.push(line("Vervaldatum wordt", dutch(datum)));
+        lines.push(line("Vervaldatum wordt", dutch(datum)).was(datum_nu(now, "vervaldatum")));
     }
     if let (Some(datum), Some(vervalt)) =
         (date_at(&offerte, "datum"), date_at(&offerte, "vervaldatum"))
@@ -2700,18 +2809,31 @@ pub fn offerte_gewijzigd(
                 return Err("Het offertenummer mag niet leeg zijn".into());
             }
             offerte.insert(key.into(), json!(value));
-            lines.push(line(&format!("{label} wordt"), value));
+            lines.push(
+                line(&format!("{label} wordt"), value)
+                    .was(now.get(key).and_then(Value::as_str).unwrap_or_default()),
+            );
         }
     }
     if let Some(status) = args.status_id {
         offerte.insert("statusId".into(), json!(status));
-        lines.push(line("Status wordt", format!("id {status}")));
+        lines.push(line("Status wordt", format!("id {status}")).was(
+            match now.get("statusId").and_then(Value::as_u64) {
+                Some(id) => format!("id {id}"),
+                None => String::new(),
+            },
+        ));
     }
     let regels = match &args.regels {
         Some(regels) => {
             let in_ex = args.bedragen.unwrap_or_else(|| {
                 InEx::from_code(offerte.get("inEx").and_then(Value::as_str).unwrap_or("EX"))
             });
+            regels_verdwijnen(
+                regels_nu,
+                InEx::from_code(now.get("inEx").and_then(Value::as_str).unwrap_or("EX")),
+                books,
+            );
             offerte.insert("inEx".into(), json!(in_ex.code()));
             let (regels, regel_lines) = offerte_regels(regels, in_ex, books)?;
             lines.push(line("Regels", "alle regels worden vervangen door:"));
@@ -2925,6 +3047,24 @@ pub enum Per {
 }
 
 impl Per {
+    /// The name of a code e-Boekhouden gave, or the code itself.
+    fn naam_van(code: &str) -> String {
+        [
+            Self::Week,
+            Self::TweeWeken,
+            Self::VierWeken,
+            Self::Maand,
+            Self::TweeMaanden,
+            Self::Kwartaal,
+            Self::Halfjaar,
+            Self::Jaar,
+            Self::TweeJaar,
+        ]
+        .into_iter()
+        .find(|per| per.code() == code)
+        .map_or_else(|| code.to_owned(), |per| per.naam().to_owned())
+    }
+
     fn code(self) -> &'static str {
         match self {
             Self::Week => "W",
@@ -3135,43 +3275,58 @@ pub fn abonnement_gewijzigd(
         if naam.chars().count() > 50 {
             return Err("De naam van het abonnement is te lang (hoogstens 50 tekens)".into());
         }
-        lines.push(line("Naam wordt", &naam));
+        lines.push(line("Naam wordt", &naam).was(&old_naam));
         factuur.insert("nummer".into(), json!(naam));
         changed = true;
     }
     if let Some(new) = args.per {
-        lines.push(line("Factureren wordt", new.naam()));
+        lines.push(line("Factureren wordt", new.naam()).was(Per::naam_van(&per)));
         per = new.code().to_owned();
         changed = true;
     }
     if let Some(termijn) = args.termijn {
-        lines.push(line("Betalingstermijn wordt", format!("{termijn} dagen")));
+        lines.push(line("Betalingstermijn wordt", format!("{termijn} dagen")).was(termijn_nu(now)));
         factuur.insert("termijn".into(), json!(termijn));
         changed = true;
     }
     if let Some(datum) = &args.start {
+        let was = dutch(start);
         start = parse_date(datum)?;
-        lines.push(line("Startdatum wordt", dutch(start)));
+        lines.push(line("Startdatum wordt", dutch(start)).was(was));
         changed = true;
     }
     if let Some(datum) = &args.prolongatie {
+        let was = dutch(prolongatie);
         prolongatie = parse_date(datum)?;
-        lines.push(line("Prolongatiedatum wordt", dutch(prolongatie)));
+        lines.push(line("Prolongatiedatum wordt", dutch(prolongatie)).was(was));
         changed = true;
     }
     if prolongatie < start {
         return Err("De prolongatiedatum ligt voor de startdatum".into());
     }
     if let Some(kenmerk) = &args.kenmerk {
-        lines.push(line("Kenmerk wordt", kenmerk.trim()));
+        lines.push(
+            line("Kenmerk wordt", kenmerk.trim()).was(
+                now.get("kenmerk")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+            ),
+        );
         factuur.insert("kenmerk".into(), json!(kenmerk.trim()));
         changed = true;
     }
     if let Some(stop) = args.niet_factureren {
-        lines.push(line(
-            "Tijdelijk niet factureren",
-            if stop { "aan" } else { "uit" },
-        ));
+        lines.push(
+            line(
+                "Tijdelijk niet factureren",
+                if stop { "aan" } else { "uit" },
+            )
+            .was(match now.get("geenFactuur").and_then(Value::as_bool) {
+                Some(true) => "aan",
+                Some(false) => "uit",
+                None => "onbekend",
+            }),
+        );
         factuur.insert("geenFactuur".into(), json!(stop));
         changed = true;
     }
@@ -4969,16 +5124,16 @@ mod tests {
             regels: None,
             account: None,
         };
-        assert!(offerte_gewijzigd(&args, &now, &books()).is_err());
+        assert!(offerte_gewijzigd(&args, &now, &json!([]), &books()).is_err());
         args.kenmerk = Some(" Gewijzigd ".into());
-        let (built, regels) = offerte_gewijzigd(&args, &now, &books()).unwrap();
+        let (built, regels) = offerte_gewijzigd(&args, &now, &json!([]), &books()).unwrap();
         assert_eq!(built.body["kenmerk"], "Gewijzigd");
         assert_eq!(built.body["id"], 2587158);
         assert_eq!(built.body["sjabloonId"], 446945);
         assert!(regels.is_none(), "the lines stay");
         args.regels = Some(vec![factuurregel()]);
         assert_eq!(
-            offerte_gewijzigd(&args, &now, &books())
+            offerte_gewijzigd(&args, &now, &json!([]), &books())
                 .unwrap()
                 .1
                 .unwrap()
@@ -4986,7 +5141,7 @@ mod tests {
             1
         );
         args.vervaldatum = Some("2026-10-01".into());
-        assert!(offerte_gewijzigd(&args, &now, &books()).is_err());
+        assert!(offerte_gewijzigd(&args, &now, &json!([]), &books()).is_err());
     }
 
     #[test]

@@ -653,6 +653,10 @@ impl RequestLog {
         account: Option<(Uuid, String)>,
         had_session: bool,
     ) -> u64 {
+        // A call for `akkoord` holds what the user has not seen yet, or what is on his card: none of it stays here.
+        if crate::stand::nu().is_some() {
+            return 0;
+        }
         self.record(call, parent, client, account, had_session, false)
     }
 

@@ -17,6 +17,7 @@ mod reqlog;
 mod secrets;
 mod settings;
 mod signin;
+mod stand;
 mod state;
 mod statement;
 mod tools;

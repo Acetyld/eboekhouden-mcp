@@ -925,18 +925,26 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Btw-aangifte verwerkt in de boekhouding; data zijn de nummers van de mutaties. Er is niets naar de Belastingdienst gestuurd.",
-            move |this, run, args| async move {
-                let periode = BtwPeriode::new(args.jaar, args.periode_type.as_ref(), args.periode)?;
-                let model = this
-                    .btwaangifte_get(&run, "btw-aangifte/aangifte", periode.query())
-                    .await?;
-                let built = aangifte_verwerken(&model, periode, args.bedragen_van, &args.btw, today())?;
-                this.approve(&run, TOOL, &built, true).await?;
-                this.btwaangifte_send(&run, "POST", "btw-aangifte/verwerk", Some(&built.body))
-                    .await
-            },
+            Self::plan_btwaangifte_verwerken,
         )
         .await
+    }
+
+    /// What `btwaangifte_verwerken` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_btwaangifte_verwerken(
+        this: Lezer,
+        run: Arc<Run>,
+        args: AangifteVerwerkenArgs,
+    ) -> Result<Plan, Halt> {
+        let periode = BtwPeriode::new(args.jaar, args.periode_type.as_ref(), args.periode)?;
+        let model = this
+            .btwaangifte_get(&run, "btw-aangifte/aangifte", periode.query())
+            .await?;
+        let built = aangifte_verwerken(&model, periode, args.bedragen_van, &args.btw, today())?;
+        Ok(Plan::new(built, true, move |this, run, built| async move {
+            this.btwaangifte_send(&run, "POST", "btw-aangifte/verwerk", Some(&built.body))
+                .await
+        }))
     }
 
     #[tool(
@@ -961,29 +969,44 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Gedaan; btwaangifte_correcties toont het verschil nu zoals gevraagd. Er is niets naar de Belastingdienst gestuurd.",
-            move |this, run, args| async move {
-                let periode = BtwPeriode::new(args.jaar, args.periode_type.as_ref(), args.periode)?;
-                if args.periode_code.trim().is_empty() {
-                    return Err(Halt::Error("Geef de periodCode van de rij uit btwaangifte_correcties".into()));
-                }
-                let mut query = vec![("category".to_owned(), args.rubriek.code().to_owned())];
-                query.extend(periode.query());
-                let rows = this
-                    .btwaangifte_rows(&run, "btw-aangifte/correcties/gridtable", &query)
-                    .await?;
-                let built = verschil_negeren(
-                    &rows,
-                    periode,
-                    args.rubriek,
-                    &args.periode_code,
-                    args.opheffen.unwrap_or(false),
-                )?;
-                this.approve(&run, TOOL, &built, true).await?;
-                this.btwaangifte_send(&run, "POST", "btw-aangifte/correcties/toggleignore", Some(&built.body))
-                    .await
-            },
+            Self::plan_btwaangifte_verschil_negeren,
         )
         .await
+    }
+
+    /// What `btwaangifte_verschil_negeren` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_btwaangifte_verschil_negeren(
+        this: Lezer,
+        run: Arc<Run>,
+        args: VerschilNegerenArgs,
+    ) -> Result<Plan, Halt> {
+        let periode = BtwPeriode::new(args.jaar, args.periode_type.as_ref(), args.periode)?;
+        if args.periode_code.trim().is_empty() {
+            return Err(Halt::Error(
+                "Geef de periodCode van de rij uit btwaangifte_correcties".into(),
+            ));
+        }
+        let mut query = vec![("category".to_owned(), args.rubriek.code().to_owned())];
+        query.extend(periode.query());
+        let rows = this
+            .btwaangifte_rows(&run, "btw-aangifte/correcties/gridtable", &query)
+            .await?;
+        let built = verschil_negeren(
+            &rows,
+            periode,
+            args.rubriek,
+            &args.periode_code,
+            args.opheffen.unwrap_or(false),
+        )?;
+        Ok(Plan::new(built, true, move |this, run, built| async move {
+            this.btwaangifte_send(
+                &run,
+                "POST",
+                "btw-aangifte/correcties/toggleignore",
+                Some(&built.body),
+            )
+            .await
+        }))
     }
 
     #[tool(
@@ -1008,29 +1031,37 @@ impl EbMcp {
             account.as_deref(),
             args,
             "Suppletie verwerkt in de boekhouding; data zijn de nummers van de mutaties. Er is niets naar de Belastingdienst gestuurd.",
-            move |this, run, args| async move {
-                let id = args.aangifte_id;
-                let mag = this
-                    .btwaangifte_get(&run, &format!("suppletie/canSuppletie/{id}"), Vec::new())
-                    .await?;
-                if mag.get("succes").and_then(Value::as_bool) != Some(true) {
-                    let melding = text_of(&mag, "melding");
-                    return Err(Halt::Error(if melding.is_empty() {
-                        "e-Boekhouden staat voor deze aangifte geen suppletie toe".to_owned()
-                    } else {
-                        format!("e-Boekhouden staat voor deze aangifte geen suppletie toe: {melding}")
-                    }));
-                }
-                let model = this
-                    .btwaangifte_get(&run, &format!("suppletie/getSuppletie/{id}"), Vec::new())
-                    .await?;
-                let built = suppletie_verwerken(&model, &args.btw)?;
-                this.approve(&run, TOOL, &built, true).await?;
-                this.btwaangifte_send(&run, "POST", "suppletie/verwerk", Some(&built.body))
-                    .await
-            },
+            Self::plan_suppletie_verwerken,
         )
         .await
+    }
+
+    /// What `suppletie_verwerken` reads and makes of it. Nothing goes out: the change itself is `Plan::doen`.
+    pub(in crate::tools) async fn plan_suppletie_verwerken(
+        this: Lezer,
+        run: Arc<Run>,
+        args: SuppletieVerwerkenArgs,
+    ) -> Result<Plan, Halt> {
+        let id = args.aangifte_id;
+        let mag = this
+            .btwaangifte_get(&run, &format!("suppletie/canSuppletie/{id}"), Vec::new())
+            .await?;
+        if mag.get("succes").and_then(Value::as_bool) != Some(true) {
+            let melding = text_of(&mag, "melding");
+            return Err(Halt::Error(if melding.is_empty() {
+                "e-Boekhouden staat voor deze aangifte geen suppletie toe".to_owned()
+            } else {
+                format!("e-Boekhouden staat voor deze aangifte geen suppletie toe: {melding}")
+            }));
+        }
+        let model = this
+            .btwaangifte_get(&run, &format!("suppletie/getSuppletie/{id}"), Vec::new())
+            .await?;
+        let built = suppletie_verwerken(&model, &args.btw)?;
+        Ok(Plan::new(built, true, move |this, run, built| async move {
+            this.btwaangifte_send(&run, "POST", "suppletie/verwerk", Some(&built.body))
+                .await
+        }))
     }
 }
 
