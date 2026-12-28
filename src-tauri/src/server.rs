@@ -337,6 +337,7 @@ pub async fn run(config: Config, accounts: AccountStore) -> Result<(), String> {
         state.clone(),
         Arc::new(RwLock::new(config.token)),
         &config.hosts,
+        Some(mcp::SERVER_SESSION_IDLE),
     );
     let result = tokio::select! {
         served = mcp::serve_at(config.listen, router) => served.map_err(|e| format!("de server stopte: {e}")),
