@@ -20,6 +20,8 @@ enum Antwoord {
     Fout(StatusCode),
     /// Takes the change and says nothing for this long.
     Traag(Duration),
+    /// Takes the change, begins to answer and breaks off.
+    Afgebroken,
 }
 
 #[derive(Default)]
@@ -29,11 +31,17 @@ struct Nep {
     gezien: Mutex<Vec<(String, Value)>>,
     /// The answer to the next changes; the last one stays.
     antwoorden: Mutex<Vec<Antwoord>>,
+    /// Every read is answered as if nobody is signed in.
+    uitgelogd: AtomicBool,
 }
 
 impl Nep {
     fn zet(&self, path: &str, value: Value) {
         self.boek.lock().unwrap().insert(path.to_owned(), value);
+    }
+
+    fn weg(&self, path: &str) {
+        self.boek.lock().unwrap().remove(path);
     }
 
     fn antwoordt(&self, antwoorden: &[Antwoord]) {
@@ -57,10 +65,14 @@ impl Nep {
                         "icpopgave/",
                         "incassobestand/create",
                         "bericht/8",
+                        "/bh/mingz.asp",
                     ]
                     .iter()
                     .any(|p| path.starts_with(p));
                     if method == Method::GET && !doet {
+                        if nep.uitgelogd.load(Ordering::SeqCst) {
+                            return StatusCode::UNAUTHORIZED.into_response();
+                        }
                         return match nep.boek.lock().unwrap().get(&path) {
                             Some(value) => axum::Json(value.clone()).into_response(),
                             None => StatusCode::NOT_FOUND.into_response(),
@@ -87,6 +99,13 @@ impl Nep {
                         Antwoord::Traag(duur) => {
                             tokio::time::sleep(duur).await;
                             axum::Json(json!(true)).into_response()
+                        }
+                        Antwoord::Afgebroken => {
+                            let stukken = futures_util::stream::iter([
+                                Ok(axum::body::Bytes::from_static(b"{\"mutNr\": ")),
+                                Err(std::io::Error::other("weg")),
+                            ]);
+                            axum::body::Body::from_stream(stukken).into_response()
                         }
                     }
                 }
@@ -519,6 +538,10 @@ async fn an_unknown_outcome_is_never_tried_again() {
             Antwoord::Fout(StatusCode::INTERNAL_SERVER_ERROR),
             "onbekend",
         ),
+        // Broken off halfway, and an answer some of e-Boekhouden's screens take for "not confirmed".
+        (Antwoord::Afgebroken, "onbekend"),
+        (Antwoord::Json(json!(false)), "onbekend"),
+        (Antwoord::Fout(StatusCode::CONFLICT), "onbekend"),
         (Antwoord::Fout(StatusCode::BAD_REQUEST), "mislukt"),
     ] {
         let proef = Proef::new(Rights::ASK).await;
@@ -603,6 +626,13 @@ async fn a_card_warns_and_refuses_what_it_does_not_know() {
         kaart["delen"][0],
         json!({"soort": "let", "tekst": kaart::ONHERROEPELIJK})
     );
+    let kaart = proef
+        .voorbeeld(&wijzig(16, "4560").replace("\"btw_code\"", "\"btwcode\""))
+        .await;
+    assert!(
+        kaart["fout"].as_str().unwrap().contains("btwcode"),
+        "a field inside a line: {kaart}"
+    );
     for opdracht in [
         "geen json".to_owned(),
         json!({"actie": "mutatie_wijzigen"}).to_string(),
@@ -611,6 +641,7 @@ async fn a_card_warns_and_refuses_what_it_does_not_know() {
         json!({"actie": "akkoord_uitvoeren", "gegevens": {}}).to_string(),
         json!({"actie": "relatie_toevoegen", "gegevens": {"bedrijf": "X", "code": "X", "verzonnen": 1}}).to_string(),
         json!({"actie": "relatie_toevoegen", "gegevens": {}, "extra": 1}).to_string(),
+        json!({"actie": "mutatie_wijzigen", "gegevens": {"nr": 16, "regels": [{"tegenrekening": "4560", "bedrag": 1.0, "verzonnen": 1}]}}).to_string(),
         json!({"actie": "mutatie_wijzigen", "gegevens": {"nr": 404, "omschrijving": "x"}}).to_string(),
         json!({"actie": "mutatie_wijzigen", "gegevens": {"nr": 16, "account": "Ander"}}).to_string(),
     ] {
@@ -1101,6 +1132,14 @@ async fn the_other_write_tools_get_a_card_and_go_out_with_it() {
         if weg == 0 || !["gedaan", "onbekend"].contains(&uitkomst["status"].as_str().unwrap()) {
             mis.push(format!("{actie}: {weg} sent, {uitkomst}"));
         }
+        // One request each, except where the tool sends the change in parts.
+        let verwacht = match actie {
+            "archief_uploaden" => 1..=2,
+            _ => 1..=1,
+        };
+        if !verwacht.contains(&weg) {
+            mis.push(format!("{actie}: {weg} requests"));
+        }
     }
     assert!(mis.is_empty(), "{}", mis.join("\n"));
 }
@@ -1157,6 +1196,539 @@ async fn an_attachment_is_part_of_the_yes() {
         uitkomst["tekst"].as_str().unwrap().contains("3909"),
         "{uitkomst}"
     );
+}
+
+/// A statement shows every line that goes in and none that is left out, and what goes out is the statement of
+/// the card.
+#[tokio::test]
+async fn a_statement_shows_each_line_and_goes_out_as_shown() {
+    use base64::Engine;
+    let proef = Proef::new(Rights::ASK).await;
+    proef.nep.zet(
+        "grootboekrekening/bankgiro",
+        json!([{"id": 11, "code": "1010", "omschrijving": "Bank", "inactief": false}]),
+    );
+    let importregel = |rekening: &str| {
+        grid(
+            &[
+                "id",
+                "bijAf",
+                "omschrijving",
+                "mutatiesoort",
+                "tegenrekening",
+            ],
+            json!([[31, "Afschrijving", "CURSOR", "Geld uitgegeven", rekening]]),
+        )
+    };
+    proef
+        .nep
+        .zet("importregel/gridtable", importregel("4560 Software"));
+    let csv = "Transactiedatum,Omschrijving,Bedrag in EUR\n2026-10-27,KOSTEN,\"-24,00\"\n2026-10-26,AL GEBOEKT,\"2.000,04\"\n2026-10-17,CURSOR,\"-48,26\"\n";
+    let opdracht = |csv: &str| {
+        let inhoud = base64::engine::general_purpose::STANDARD.encode(csv);
+        json!({"actie": "afschrift_inlezen", "gegevens": {"naam": "kaart.csv", "inhoud_base64": inhoud, "rekening": "1010",
+            "overslaan": [{"omschrijving_bevat": "AL GEBOEKT"}]}})
+        .to_string()
+    };
+    let een = opdracht(csv);
+    let (kaart, bewijs) = proef.kaart(&een).await;
+    assert_eq!(kaart["soort"], "ingrijpend", "{kaart}");
+    assert!(kaart.get("groep").is_none(), "{kaart}");
+    let tabel = kaart["delen"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["soort"] == "tabel")
+        .unwrap_or_else(|| panic!("{kaart}"));
+    assert_eq!(tabel["rijen"].as_array().unwrap().len(), 2, "{tabel}");
+    assert!(tabel["rijen"].to_string().contains("€ -48,26"), "{tabel}");
+    assert!(
+        !tabel["rijen"].to_string().contains("AL GEBOEKT"),
+        "{tabel}"
+    );
+    let (ander, _) = proef.kaart(&opdracht(&csv.replace("48,26", "48,27"))).await;
+    assert_ne!(kaart["vingerafdruk"], ander["vingerafdruk"]);
+    // e-Boekhouden books what fits a rule at once: the card says so and shows the rules, and one that books
+    // on another account since then stops it.
+    let tekst = kaart["delen"].to_string();
+    assert!(
+        tekst.contains("boekt e-Boekhouden meteen") && tekst.contains("4560 Software"),
+        "{tekst}"
+    );
+    proef
+        .nep
+        .zet("importregel/gridtable", importregel("4550 Bankkosten"));
+    let uitkomst = proef.uitvoeren(&een, &kaart, &bewijs).await;
+    assert_eq!(uitkomst["status"], "gewijzigd", "{uitkomst}");
+    assert_eq!(proef.nep.gezien(), []);
+    let (kaart, bewijs) = proef.kaart(&een).await;
+    proef
+        .nep
+        .antwoordt(&[Antwoord::Fout(StatusCode::BAD_GATEWAY)]);
+    let uitkomst = proef.uitvoeren(&een, &kaart, &bewijs).await;
+    assert_eq!(uitkomst["status"], "onbekend", "{uitkomst}");
+    let gezien = proef.nep.gezien();
+    assert_eq!(gezien.len(), 1, "{gezien:?}");
+    assert_eq!(gezien[0].0, "POST importfile/uploadfile");
+}
+
+fn factuur_73(proef: &Proef) {
+    proef
+        .state
+        .set_administration(proef.account, "Voorbeeld Studio");
+    let zet = |path: &str, value: Value| proef.nep.zet(path, value);
+    zet(
+        "factuur/73",
+        json!({"id": 73, "nummer": "F00073", "relatieId": 3, "datum": "2026-12-01T00:00:00", "termijn": 14, "sjabloonId": 5, "inEx": "EX", "type": "V"}),
+    );
+    zet(
+        "factuur/normaal/gridtable",
+        grid(
+            &[
+                "id",
+                "nummer",
+                "relatie",
+                "datum",
+                "bedragExcl",
+                "bedragIncl",
+                "verwerkt",
+            ],
+            json!([[
+                73,
+                "F00073",
+                "Voorbeeldklant",
+                "2026-12-01T00:00:00",
+                100.0,
+                121.0,
+                null
+            ]]),
+        ),
+    );
+    zet("factuuritem/griditems", factuurregel(80, 100.0));
+    zet(
+        "relatie/3",
+        json!({"id": 3, "bedrijf": "Voorbeeldklant", "code": "VK", "email": "a@klant.example"}),
+    );
+    zet(
+        "user",
+        json!({"id": 5, "email": "a@voorbeeld.example", "volledigeNaam": "A. Tester"}),
+    );
+    zet("factuur/nextfactuurnummer", json!("F00074"));
+    zet(
+        "factuursetting",
+        json!({"factuurSjabloonId": 5, "verwerken": false}),
+    );
+}
+
+fn factuurregel(rekening: u64, prijs: f64) -> Value {
+    json!([{"id": 9001, "omschrijving": "Werk", "aantal": 1, "prijsExcl": prijs, "prijsIncl": 121.0, "btw": "HOOG_VERK_21", "grootboekId": rekening}])
+}
+
+/// The lines of an invoice decide what is booked and what the customer gets: they are on the card, and a line that
+/// changed after it stops the change, with the totals and everything else the same.
+#[tokio::test]
+async fn the_lines_of_an_invoice_are_part_of_the_yes() {
+    let proef = Proef::new(Rights::ASK).await;
+    for (actie, gegevens) in [
+        ("factuur_verwerken", json!({"id": 73})),
+        (
+            "factuur_mailen",
+            json!({"id": 73, "onderwerp": "Factuur", "bericht": "Zie bijlage"}),
+        ),
+        (
+            "facturen_mailen",
+            json!({"ids": [73], "onderwerp": "Factuur", "bericht": "Zie bijlage"}),
+        ),
+    ] {
+        factuur_73(&proef);
+        proef.state.client.nieuwe_minuut();
+        let opdracht = json!({"actie": actie, "gegevens": gegevens}).to_string();
+        let (kaart, bewijs) = proef.kaart(&opdracht).await;
+        let tekst = kaart["delen"].to_string();
+        assert!(tekst.contains("Werk"), "{actie}: {tekst}");
+        if actie == "factuur_verwerken" {
+            assert!(tekst.contains("8000 Omzet"), "{tekst}");
+        }
+        proef
+            .nep
+            .zet("factuuritem/griditems", factuurregel(45, 100.0));
+        let uitkomst = proef.uitvoeren(&opdracht, &kaart, &bewijs).await;
+        assert_eq!(uitkomst["status"], "gewijzigd", "{actie}: {uitkomst}");
+    }
+    assert_eq!(proef.nep.gezien(), []);
+}
+
+/// Which subscriptions get an invoice is e-Boekhouden's choice: without one certain reading there is no card.
+#[test]
+fn subscriptions_are_only_shown_when_they_are_certain() {
+    let dag = |d: &str| {
+        let (y, m, d) = parse_date(d).unwrap();
+        chrono::NaiveDate::from_ymd_opt(y, m, d).unwrap()
+    };
+    let rij = |naam: &str, datum: &str, geen: bool| json!({"nummer": naam, "expiratieDatum": format!("{datum}T00:00:00"), "geenFactuur": geen});
+    let rijen = [
+        rij("later", "2027-02-01", false),
+        rij("oud", "2026-12-01", false),
+        rij("vandaag", "2026-12-28", false),
+        rij("gepauzeerd", "2026-12-02", true),
+        rij("week", "2027-01-02", false),
+    ];
+    let kies = |rijen: &[Value], tot: &str, aantal: usize| {
+        welke_abonnementen(rijen, &["expiratie"], dag("2026-12-28"), dag(tot), aantal).map(|k| {
+            k.iter()
+                .map(|r| r["nummer"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(kies(&rijen, "2026-12-28", 2).unwrap(), ["oud", "vandaag"]);
+    assert_eq!(
+        kies(&rijen, "2027-01-04", 3).unwrap(),
+        ["oud", "vandaag", "week"]
+    );
+    // One for today or one that expired: both readings give one.
+    assert_eq!(kies(&rijen, "2026-12-28", 1), None);
+    // A count that fits no reading, and a row without a date.
+    assert_eq!(kies(&rijen, "2026-12-28", 4), None);
+    let mut zonder = rijen.to_vec();
+    zonder.push(json!({"nummer": "zonder datum"}));
+    assert_eq!(kies(&zonder, "2026-12-28", 2), None);
+}
+
+/// A credit invoice takes the discount of the lines along: the total on the card counts it.
+#[tokio::test]
+async fn a_credit_invoice_counts_the_discount() {
+    let proef = Proef::new(Rights::ASK).await;
+    factuur_73(&proef);
+    let opdracht = json!({"actie": "factuur_crediteren", "gegevens": {"id": 73}}).to_string();
+    let met = |korting: f64, perc: bool| {
+        let mut regels = factuurregel(80, 100.0);
+        regels[0]["korting"] = json!(korting);
+        regels[0]["kortingIsPerc"] = json!(perc);
+        proef.nep.zet("factuuritem/griditems", regels);
+    };
+    met(10.0, true);
+    let (kaart, _) = proef.kaart(&opdracht).await;
+    let tekst = kaart["delen"].to_string();
+    assert!(
+        tekst.contains("10 % korting") && tekst.contains("€ -108,90"),
+        "{tekst}"
+    );
+    met(10.0, false);
+    let (kaart, _) = proef.kaart(&opdracht).await;
+    let tekst = kaart["delen"].to_string();
+    assert!(
+        tekst.contains("rekent e-Boekhouden uit") && !tekst.contains("€ -121,00"),
+        "{tekst}"
+    );
+}
+
+/// Fewer payments in the file than asked for, and write-offs that failed, are told in the outcome.
+#[test]
+fn a_change_that_came_out_smaller_says_so() {
+    let (status, tekst) = beoordeel(
+        &Ok(
+            json!({"uitkomst": "gemaakt", "aantal": 1, "gevraagd": 2, "let_op_aantal": "e-Boekhouden zette 1 van de 2 facturen in het bestand.",
+                "naar_bank": {"uitkomst": "niet_verstuurd", "voor_de_gebruiker": "Kijk welke erin zitten."}}),
+        ),
+        &[Afloop::Gelukt],
+    );
+    assert_eq!(status, Status::Gedaan);
+    for woord in [
+        "1 van de 2",
+        "niet naar de bank",
+        "Betalingen gevraagd: 2",
+        "Betalingen in het bestand: 1",
+    ] {
+        assert!(tekst.contains(woord), "{woord}: {tekst}");
+    }
+    let (_, tekst) = beoordeel(
+        &Ok(json!({"afgeboekt": [1], "fouten": ["factuur F2: periode afgesloten"]})),
+        &[Afloop::Gelukt],
+    );
+    assert!(tekst.contains("factuur F2: periode afgesloten"), "{tekst}");
+}
+
+/// What a text for a customer hides, and what a new invoice holds next to its lines, is on the card.
+#[tokio::test]
+async fn the_card_shows_what_the_plain_words_leave_out() {
+    let proef = Proef::new(Rights::ASK).await;
+    factuur_73(&proef);
+    let sjabloon = |link: &str| json!({"id": 6, "naam": "Factuur", "subject": "Uw factuur", "body": format!("<p>Betaal <a href=\"{link}\">hier</a></p>"), "vanNaam": "A", "vanEmail": "a@voorbeeld.example", "cc": "", "bcc": ""});
+    proef
+        .nep
+        .zet("EmailSjabloonAb/6", sjabloon("https://bank.example"));
+    let regel = json!({"omschrijving": "Werk", "aantal": 1, "prijs": 100.0, "btw_code": "HOOG_VERK_21", "tegenrekening": "8000"});
+    let nieuw = json!({"naam": "Nieuw", "onderwerp": "Dag", "bericht": "Een < twee", "van_naam": "A", "van_email": "a@voorbeeld.example",
+        "cc": "cc@voorbeeld.example", "bcc": "bcc@voorbeeld.example"});
+    let zaken: [(&str, Value, &[&str]); 3] = [
+        (
+            "emailsjabloon_wijzigen",
+            json!({"id": 6, "bericht": sjabloon("https://elders.example")["body"]}),
+            &["https://bank.example", "https://elders.example"],
+        ),
+        (
+            "emailsjabloon_toevoegen",
+            nieuw,
+            &[
+                "cc@voorbeeld.example",
+                "bcc@voorbeeld.example",
+                "Een < twee",
+            ],
+        ),
+        (
+            "factuur_toevoegen",
+            json!({"relatie_id": 3, "regels": [regel], "factuurtekst": "Graag voor vrijdag", "kenmerk": "PO-77"}),
+            &["Graag voor vrijdag", "PO-77", "relatie 3"],
+        ),
+    ];
+    for (actie, gegevens, woorden) in zaken {
+        let opdracht = json!({"actie": actie, "gegevens": gegevens}).to_string();
+        let (kaart, _) = proef.kaart(&opdracht).await;
+        for woord in woorden {
+            assert!(
+                kaart["delen"].to_string().contains(woord),
+                "{actie}: {woord} in {kaart}"
+            );
+        }
+    }
+    // The text of a template goes to the customer: where its links lead is on the card of the mail too.
+    proef.nep.zet(
+        "emailsjabloonab/forfactuur",
+        json!([{"id": 6, "naam": "Factuur"}]),
+    );
+    proef.nep.zet(
+        "factuur/maildata/6/73",
+        json!({"subject": "Uw factuur", "body": "<p>Betaal <a href=\"https://bank.example\">hier</a><style>p{}</style></p>", "vanNaam": "A", "vanEmail": "a@voorbeeld.example", "cc": "", "bcc": ""}),
+    );
+    let opdracht =
+        json!({"actie": "factuur_mailen", "gegevens": {"id": 73, "sjabloon_id": 6}}).to_string();
+    let (kaart, _) = proef.kaart(&opdracht).await;
+    let tekst = kaart["delen"].to_string();
+    assert!(
+        tekst.contains("https://bank.example") && tekst.contains("<style>"),
+        "{tekst}"
+    );
+    for (html, wel) in [
+        ("<p>Hallo <b>daar</b></p>", false),
+        ("a < b", true),
+        ("<!-- weg --><p>x</p>", true),
+        ("<span style=\"display:none\">x</span>", true),
+        ("<script>x</script>", true),
+        ("zonder opmaak", false),
+    ] {
+        assert_eq!(verbergt(html), wel, "{html}");
+    }
+}
+
+/// A booking that is gone since the card has changed; a line that is dead says nothing about it.
+#[tokio::test]
+async fn what_is_gone_has_changed_and_what_cannot_be_read_has_not() {
+    let proef = Proef::new(Rights::ASK).await;
+    let opdracht = wijzig(16, "4560");
+    let (kaart, bewijs) = proef.kaart(&opdracht).await;
+    proef.nep.weg("mutatie/nr/16/model");
+    let uitkomst = proef.uitvoeren(&opdracht, &kaart, &bewijs).await;
+    assert_eq!(uitkomst["status"], "gewijzigd", "{uitkomst}");
+    proef.nep.zet(
+        "mutatie/nr/16/model",
+        mutatie(16, "Voorbeeldleverancier licenties"),
+    );
+    let (kaart, bewijs) = proef.kaart(&opdracht).await;
+    proef.nep.uitgelogd.store(true, Ordering::SeqCst);
+    let uitkomst = proef.uitvoeren(&opdracht, &kaart, &bewijs).await;
+    assert_eq!(uitkomst["status"], "mislukt", "{uitkomst}");
+    assert_eq!(proef.nep.gezien(), []);
+}
+
+/// A preview never signs in, a change signs in once before it is prepared, and from then on it stays in that
+/// session: another sign-in may be in other books.
+#[tokio::test]
+async fn a_change_stays_in_the_session_it_was_prepared_in() {
+    let proef = Proef::new(Rights::ASK).await;
+    let keren = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    proef.state.on_sign_in({
+        let keren = keren.clone();
+        move |_| {
+            keren.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let opdracht = wijzig(16, "4560");
+    let (kaart, bewijs) = proef.kaart(&opdracht).await;
+    proef.nep.uitgelogd.store(true, Ordering::SeqCst);
+    let vers = Proef::voorbeeld(&proef, &opdracht.replace("16", "17")).await;
+    assert_eq!(vers["ok"], false, "{vers}");
+    let vers = proef.voorbeeld(&opdracht).await;
+    assert_eq!(vers["ok"], false, "{vers}");
+    assert_eq!(
+        keren.load(Ordering::SeqCst),
+        0,
+        "a preview does not sign in"
+    );
+    let _ = tokio::time::timeout(
+        Duration::from_millis(300),
+        proef.uitvoeren(&opdracht, &kaart, &bewijs),
+    )
+    .await;
+    assert_eq!(keren.load(Ordering::SeqCst), 1);
+    assert_eq!(proef.nep.gezien(), []);
+
+    let proef = Proef::new(Rights::ASK).await;
+    let account = proef.state.accounts.get(proef.account).unwrap();
+    let run = Run {
+        id: 0,
+        client: "test".into(),
+        account: account.clone(),
+        write: None,
+    };
+    let stand = Stand::lezen(false);
+    let lees = || {
+        stand::met(
+            stand.clone(),
+            proef.mcp.lezer.lees(&run, "mutatie/nr/16/model", &[]),
+        )
+    };
+    assert!(lees().await.ok());
+    proef
+        .state
+        .jar_put("andere", vec![("auth-token".into(), "jwt2".into())]);
+    proef
+        .state
+        .add_session(account.id, &account.label, "andere");
+    assert!(!lees().await.ok(), "another session");
+    stand.uitvoeren();
+    let weg = stand::met(
+        stand.clone(),
+        proef.mcp.change(&run, "DELETE", "mutatie/777", None),
+    )
+    .await;
+    assert!(weg.is_err());
+    assert_eq!(proef.nep.gezien(), []);
+}
+
+/// Preparing a reply opens the message, which marks it as read. With `AKKOORD_ALLEEN` the tool stops before that.
+#[tokio::test]
+async fn akkoord_alleen_stops_before_anything_is_opened() {
+    for alleen in [false, true] {
+        let proef = Proef::met(Rights::ASK, |state| {
+            state.set_chat_approval(true);
+            state.set_chat_approval_danger(true);
+            state.set_akkoord_alleen(alleen);
+        })
+        .await;
+        proef.nep.zet(
+            "administratie/accountantinfo",
+            json!({"bedrijf": "Cijfers", "plaats": "Utrecht", "email": "post@cijfers.example"}),
+        );
+        proef.nep.antwoordt(&[
+            Antwoord::Json(json!({"valid": true, "isAccountant": false})),
+            Antwoord::Json(
+                json!({"id": 8, "onderwerp": "Btw", "van": "Cijfers", "datum": "2026-12-01T09:00:00"}),
+            ),
+        ]);
+        let (fout, tekst) = call(
+            proef.state.clone(),
+            "bericht_versturen",
+            json!({"antwoord_op": 8, "bericht": "Ja"}),
+        )
+        .await;
+        assert_eq!(fout, alleen, "{tekst}");
+        assert_eq!(tekst.contains("klaarzetten"), alleen, "{tekst}");
+        let geopend: Vec<String> = proef.nep.gezien().into_iter().map(|g| g.0).collect();
+        let verwacht: &[&str] = if alleen {
+            &[]
+        } else {
+            &["POST auth", "GET bericht/8"]
+        };
+        assert_eq!(geopend, verwacht);
+    }
+}
+
+/// The yes was for these payments together: a file e-Boekhouden made with fewer of them does not go to the bank.
+#[tokio::test]
+async fn a_payment_file_with_fewer_payments_stays_here() {
+    let dir = std::env::temp_dir().join(format!("ebmcp-akkoord-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let opdracht = json!({"actie": "betaalbestand_maken", "gegevens": {"naar_bank": true, "map": dir.to_string_lossy(),
+        "posten": [{"factuur": "F001", "relatie_id": 7}, {"factuur": "F002", "relatie_id": 7}]}})
+    .to_string();
+    for aantal in [1, 2] {
+        let proef = Proef::new(Rights::ASK).await;
+        let zet = |path: &str, value: Value| proef.nep.zet(path, value);
+        let open = |factuur: &str| {
+            json!([
+                factuur,
+                7,
+                "Bakkerij",
+                100.0,
+                0.0,
+                100.0,
+                "2026-10-01T00:00:00"
+            ])
+        };
+        zet(
+            "openpost/gridtable/openpost",
+            grid(
+                &[
+                    "mutFactuur",
+                    "relatieId",
+                    "bedrijf",
+                    "sBedrag",
+                    "sBetaald",
+                    "teOntvangen",
+                    "vervaldatum",
+                ],
+                json!([open("F001"), open("F002")]),
+            ),
+        );
+        zet(
+            "relatie/7",
+            json!({"id": 7, "bedrijf": "Bakkerij", "iban": "NL91 ABNA 0417 1643 00"}),
+        );
+        zet("administratie/iban", json!("NL20INGB0001234567"));
+        zet("/bh/updatesessie.asp", json!("ok"));
+        zet(
+            "openpost/export/betaalbestand/download",
+            json!("<Document/>"),
+        );
+        let (kaart, bewijs) = proef.kaart(&opdracht).await;
+        assert_eq!(kaart["soort"], "ingrijpend");
+        assert_eq!(proef.nep.gezien(), []);
+        proef.nep.antwoordt(&[
+            Antwoord::Json(json!({"fileId": 4412, "succesCount": aantal, "bankKoppel": "ING", "filename": "BETAL_1.xml", "aditFileName": "EBOEK_CT_1", "koppelId": 9})),
+            Antwoord::Json(json!("<h2>VERZENDING VOLTOOID</h2> Het bestand is verzonden naar de ING.")),
+        ]);
+        let uitkomst = proef.uitvoeren(&opdracht, &kaart, &bewijs).await;
+        assert_eq!(uitkomst["status"], "gedaan", "{uitkomst}");
+        let tekst = uitkomst["tekst"].as_str().unwrap();
+        assert!(
+            tekst.contains(&format!("Betalingen in het bestand: {aantal}")),
+            "{tekst}"
+        );
+        let gezien: Vec<String> = proef.nep.gezien().into_iter().map(|g| g.0).collect();
+        if aantal == 1 {
+            assert_eq!(gezien, ["POST openpost/export/betaalbestand"]);
+            assert!(tekst.contains("niet naar de bank"), "{tekst}");
+        } else {
+            assert_eq!(gezien.len(), 2, "{gezien:?}");
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The same path or upload with another content since the card: the yes was for the file as it was.
+#[tokio::test]
+async fn a_file_that_changed_since_the_card_stops_it() {
+    let proef = Proef::new(Rights::ASK).await;
+    let bon = std::env::temp_dir().join(format!("ebmcp-akkoord-{}.pdf", uuid::Uuid::new_v4()));
+    std::fs::write(&bon, b"%PDF-1.4 een").unwrap();
+    let opdracht = json!({"actie": "archief_uploaden", "gegevens": {"pad": bon.to_string_lossy()}})
+        .to_string();
+    let (kaart, bewijs) = proef.kaart(&opdracht).await;
+    std::fs::write(&bon, b"%PDF-1.4 twe").unwrap();
+    let uitkomst = proef.uitvoeren(&opdracht, &kaart, &bewijs).await;
+    std::fs::remove_file(&bon).unwrap();
+    assert_eq!(uitkomst["status"], "gewijzigd", "{uitkomst}");
+    assert_eq!(proef.nep.gezien(), []);
 }
 
 /// A call that was given up before its turn starts nothing.

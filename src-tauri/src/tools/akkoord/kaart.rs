@@ -58,7 +58,7 @@ pub fn maak(invoer: Invoer<'_>) -> Result<Kaart, String> {
     }
     let mut rijen = Vec::new();
     let mut velden = Vec::new();
-    if titel.chars().count() > MAX_TITEL {
+    if lengte(&titel) > MAX_TITEL {
         velden.push(json!(["Wat", titel]));
     }
     let lines = &invoer.built.lines;
@@ -144,7 +144,7 @@ pub fn maak(invoer: Invoer<'_>) -> Result<Kaart, String> {
         .iter()
         .filter(|d| d["soort"] == "velden" || d["soort"] == "rijen")
         .flat_map(teksten)
-        .any(|t| t.chars().count() > MAX_VELD);
+        .any(|t| lengte(t) > MAX_VELD);
     if delen.is_empty()
         || delen.len() > MAX_DELEN
         || te_lang
@@ -158,13 +158,21 @@ pub fn maak(invoer: Invoer<'_>) -> Result<Kaart, String> {
         .find(|l| l.label.trim() == "Aan")
         .map(|l| schoon(&l.value))
         .filter(|aan| !titel.contains(aan.as_str()));
+    // What does not fit falls off the subject, never off the address.
+    let naar = |wat: &str, woord: &str, aan: &str| {
+        let aan = format!("{woord}{aan}");
+        match MAX_KORT.checked_sub(lengte(&aan)) {
+            Some(ruimte) if ruimte >= 20 => format!("{}{aan}", kap(wat, ruimte)),
+            _ => format!("{wat}{aan}"),
+        }
+    };
     let kort = match aan {
         // "Factuur F00012 via Peppol versturen naar Studio Noord": the address says more than the name.
         Some(aan) if titel.contains(" naar ") => {
             let wat = titel.split(" naar ").next().unwrap_or_default();
-            format!("{wat} naar {aan}")
+            naar(wat, " naar ", &aan)
         }
-        Some(aan) => format!("{titel}, aan {aan}"),
+        Some(aan) => naar(&titel, ", aan ", &aan),
         None => titel.clone(),
     };
     Ok(Kaart {
@@ -209,6 +217,11 @@ fn onderwerp(lines: &[Line], titel: &str) -> (String, String) {
 /// What a value looks like on the card: names instead of ids, amounts and dates as people write them. The
 /// user's own words stay as they are.
 fn waarde(label: &str, value: &str, namen: &HashMap<u64, String>) -> String {
+    // An invisible character could turn the text around, or make two texts look the same.
+    let value: String = value
+        .chars()
+        .map(|c| if onzichtbaar(c) { '\u{fffd}' } else { c })
+        .collect();
     let value = value.trim();
     if value.is_empty() {
         return "(leeg)".to_owned();
@@ -262,9 +275,11 @@ fn waarde(label: &str, value: &str, namen: &HashMap<u64, String>) -> String {
 }
 
 fn naam(id: u64, namen: &HashMap<u64, String>) -> String {
-    namen
-        .get(&id)
-        .map_or_else(|| format!("relatie {id}"), |naam| schoon(naam))
+    // The name comes from another read than the change: the number is what the yes is for.
+    namen.get(&id).map_or_else(
+        || format!("relatie {id}"),
+        |naam| format!("{}, relatie {id}", schoon(naam)),
+    )
 }
 
 /// "… van relatie 44: …" as what stands before the number, the number and what follows.
@@ -454,13 +469,15 @@ pub fn tabellen(kop: &[&str], rijen: Vec<Vec<String>>, totaal: Vec<String>) -> V
 /// One line in a table: what does not fit is counted.
 pub fn cel(text: &str) -> String {
     let text = schoon(text);
-    let count = text.chars().count();
+    let count = lengte(&text);
     if count <= MAX_CEL {
         return text;
     }
-    let ruimte = MAX_CEL - 60;
-    let begin: String = text.chars().take(ruimte).collect();
-    format!("{begin}… (nog {} tekens niet getoond)", count - ruimte)
+    let begin = eerste(&text, MAX_CEL - 60);
+    format!(
+        "{begin}… (nog {} tekens niet getoond)",
+        count - lengte(begin)
+    )
 }
 
 fn teksten(value: &Value) -> Vec<&str> {
@@ -472,10 +489,36 @@ fn teksten(value: &Value) -> Vec<&str> {
     }
 }
 
-/// A text in pieces of at most `max` characters.
-fn stukken(text: &str, max: usize) -> Vec<String> {
-    let chars: Vec<char> = text.chars().collect();
-    chars.chunks(max).map(|c| c.iter().collect()).collect()
+/// How long the contract counts a text: JavaScript's `length`, in which an emoji is two.
+pub fn lengte(text: &str) -> usize {
+    text.encode_utf16().count()
+}
+
+/// The start of a text, at most `max` long.
+pub fn eerste(text: &str, max: usize) -> &str {
+    let mut over = max;
+    for (at, c) in text.char_indices() {
+        match over.checked_sub(c.len_utf16()) {
+            Some(rest) => over = rest,
+            None => return &text[..at],
+        }
+    }
+    text
+}
+
+/// A text in pieces of at most `max` long.
+fn stukken(mut text: &str, max: usize) -> Vec<String> {
+    let mut uit = Vec::new();
+    while !text.is_empty() {
+        let stuk = eerste(text, max);
+        uit.push(stuk.to_owned());
+        text = &text[stuk.len()..];
+    }
+    uit
+}
+
+fn onzichtbaar(c: char) -> bool {
+    matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
 }
 
 /// On one line: a line break or a control character in a name or a subject must not start a line of its own on
@@ -483,8 +526,11 @@ fn stukken(text: &str, max: usize) -> Vec<String> {
 pub fn schoon(text: &str) -> String {
     text.chars()
         .map(|c| {
-            let onzichtbaar = matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}');
-            if c.is_control() || onzichtbaar { ' ' } else { c }
+            if c.is_control() || onzichtbaar(c) {
+                ' '
+            } else {
+                c
+            }
         })
         .collect::<String>()
         .split_whitespace()
@@ -493,11 +539,10 @@ pub fn schoon(text: &str) -> String {
 }
 
 fn kap(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
+    if lengte(text) <= max {
         return text.to_owned();
     }
-    let begin: String = text.chars().take(max - 1).collect();
-    format!("{}…", begin.trim_end())
+    format!("{}…", eerste(text, max - 1).trim_end())
 }
 
 fn zin(text: &str) -> String {
@@ -620,7 +665,7 @@ mod tests {
                 rij("Naam", "Oud", "Nieuw"),
                 rij(
                     "Betaling 2",
-                    "factuur F2 van Bakkerij Jansen (code 10023): € 9,00",
+                    "factuur F2 van Bakkerij Jansen (code 10023), relatie 44: € 9,00",
                     "vervalt"
                 ),
             ])
@@ -629,12 +674,20 @@ mod tests {
             kaart.delen[2]["items"],
             json!([
                 ["Mutatie", "nr 12"],
-                ["Relatie", "Bakkerij Jansen (code 10023)"],
+                ["Relatie", "Bakkerij Jansen (code 10023), relatie 44"],
                 [
                     "Betaling 1",
-                    "factuur F1 van Bakkerij Jansen (code 10023): € 121,00"
+                    "factuur F1 van Bakkerij Jansen (code 10023), relatie 44: € 121,00"
                 ],
             ])
+        );
+    }
+
+    #[test]
+    fn an_invisible_character_shows_in_a_value() {
+        assert_eq!(
+            waarde("Bericht", "a\u{202e}b\nc", &HashMap::new()),
+            "a\u{fffd}b\nc"
         );
     }
 
@@ -703,6 +756,15 @@ mod tests {
         assert_eq!(kaart.titel.chars().count(), 120);
         assert_eq!(kaart.kort.chars().count(), 90);
         assert_eq!(kaart.delen[0]["tekst"], ONHERROEPELIJK);
+        // The contract counts as JavaScript does, and a long subject never pushes the address off.
+        let mail = Built {
+            body: Value::Null,
+            title: format!("Offerte {} mailen naar Klant", "\u{1f600}".repeat(80)),
+            lines: vec![line("Aan", "echt.adres@klant.example")],
+        };
+        let post = maak(invoer(&mail)).unwrap();
+        assert!(lengte(&post.titel) <= 120 && lengte(&post.kort) <= 90);
+        assert!(post.kort.ends_with(" naar echt.adres@klant.example"));
         // The whole title and every line are there, over blocks of 60.
         assert_eq!(kaart.delen[1]["items"][0][1].as_str().unwrap().len(), 300);
         let velden: usize = kaart.delen[1..]

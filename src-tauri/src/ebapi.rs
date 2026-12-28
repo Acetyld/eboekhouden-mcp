@@ -293,7 +293,7 @@ impl EbClient {
             }
             Ok(response) => {
                 call.status = response.status().as_u16();
-                let bytes = response.bytes().await.unwrap_or_default();
+                let (bytes, afgebroken) = lees_antwoord(response).await;
                 call.bytes = bytes.len();
                 match call.status {
                     200..=299 => {
@@ -309,6 +309,9 @@ impl EbClient {
                             "De sjabloon-editor van e-Boekhouden gaf een fout ({status})"
                         ))
                     }
+                }
+                if afgebroken {
+                    call.error = Some(AFGEBROKEN.into());
                 }
             }
         }
@@ -552,7 +555,7 @@ impl EbClient {
                     .and_then(|v| v.to_str().ok())
                     .and_then(|v| v.parse::<u64>().ok())
                     .map(Duration::from_secs);
-                let body = response.bytes().await.unwrap_or_default();
+                let (body, afgebroken) = lees_antwoord(response).await;
                 call.duration_ms = started.elapsed().as_millis() as u64;
                 call.bytes = body.len();
                 if call.status == 429 || call.status >= 500 {
@@ -603,6 +606,9 @@ impl EbClient {
                             None => format!("e-Boekhouden gaf een fout ({status})"),
                         });
                     }
+                }
+                if afgebroken {
+                    call.error = Some(AFGEBROKEN.into());
                 }
             }
         }
@@ -877,8 +883,11 @@ impl EbClient {
                     .get(reqwest::header::LOCATION)
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_owned);
-                let bytes = response.bytes().await.unwrap_or_default();
+                let (bytes, afgebroken) = lees_antwoord(response).await;
                 call.bytes = bytes.len();
+                if afgebroken {
+                    call.error = Some(AFGEBROKEN.into());
+                }
                 Some(ClassicAnswer {
                     body: String::from_utf8_lossy(&bytes).into_owned(),
                     cookies,
@@ -1012,6 +1021,17 @@ pub fn file_name_of(disposition: &str) -> Option<String> {
         .find_map(|part| part.strip_prefix("filename="))?;
     let name = value.trim_matches('"').rsplit(['/', '\\']).next()?.trim();
     (!name.is_empty() && name != "." && name != "..").then(|| name.to_owned())
+}
+
+const AFGEBROKEN: &str = "Het antwoord van e-Boekhouden brak halverwege af";
+
+/// The body of an answer, and whether it broke off. Without a call of `akkoord` that counts as an empty body, as it
+/// always did; there it makes the outcome of a change uncertain.
+async fn lees_antwoord(response: reqwest::Response) -> (axum::body::Bytes, bool) {
+    match response.bytes().await {
+        Ok(body) => (body, false),
+        Err(_) => (Default::default(), stand::nu().is_some()),
+    }
 }
 
 pub fn cookie_header(cookies: &[(String, String)]) -> String {

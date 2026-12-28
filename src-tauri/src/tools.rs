@@ -37,6 +37,15 @@ pub(crate) use akkoord::Sleutel;
 use lezer::{Lezer, Plan, editor_document};
 
 /// The answer of every way to approve that `AKKOORD_ALLEEN` closed.
+/// The write tools that leave a trace before the approval: a message that is opened counts as read, an ICP-opgave
+/// that is opened may be made, and the sjabloon editor opens a session.
+const VOORBEREIDEN_LAAT_SPOOR: [&str; 4] = [
+    "bericht_versturen",
+    "icp_regel_verwijderen",
+    "icp_regel_wijzigen",
+    "sjabloon_wijzigen",
+];
+
 pub const ALLEEN_AKKOORD: &str = "Deze wijziging vraagt goedkeuring, en op deze server gaat dat alleen via akkoord. Er is niets gewijzigd. Zet de wijziging daar klaar met boekingen_klaarzetten (actie is de naam van de schrijftool, gegevens zijn zijn argumenten): de gebruiker krijgt dan een kaart te zien en keurt hem daar goed.";
 
 mod afschrift;
@@ -1686,6 +1695,14 @@ impl EbMcp {
             let message = refusal(&run.account.label, rights, kinds[0], self.state.headless())
                 .unwrap_or_default();
             return Err(self.refuse(run, message));
+        }
+        // These do something at e-Boekhouden while they prepare: with approval only through `akkoord` they stop
+        // before that, not at `approve`.
+        if self.state.akkoord_alleen()
+            && VOORBEREIDEN_LAAT_SPOOR.contains(&tool)
+            && kinds.iter().all(|&k| rights.level(k) != Level::Auto)
+        {
+            return Err(self.refuse(run, ALLEEN_AKKOORD.to_owned()));
         }
         Ok(run)
     }
@@ -6111,6 +6128,11 @@ impl EbMcp {
             .map(|v| email(&v, "Het bcc-adres"))
             .transpose()?
             .unwrap_or_default();
+        for (wat, adres) in [("Cc", &cc), ("Bcc", &bcc)] {
+            if !adres.is_empty() {
+                stand::erbij(line(wat, adres));
+            }
+        }
         let built = Built {
             body: json!({"naam": naam, "vanNaam": van_naam, "vanEmail": van_email, "cc": cc, "bcc": bcc, "subject": subject, "body": body,
                              "useOfferte": offerte, "useFactuur": factuur, "useNB": false}),

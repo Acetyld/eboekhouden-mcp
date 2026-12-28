@@ -701,6 +701,10 @@ impl EbMcp {
     ) -> Result<Plan, Halt> {
         let periode = IcpPeriode::opgave(args.jaar, Some(args.periode_type), args.periode)?;
         let velden = opgave_velden(&args)?;
+        // What the opgave has now is only known after opening it, which may make one: no card without old values.
+        if stand::nu().is_some() {
+            return Err(Halt::Error(stand::NIET_TIJDENS_VOORBEELD.into()));
+        }
         let built = opgave_wijzigen(periode, &velden);
         Ok(Plan::new(
             built,

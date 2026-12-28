@@ -9,6 +9,8 @@ use sha2::{Digest, Sha256};
 
 /// How far ahead a proof may be valid, in seconds.
 const VOORUIT: u64 = 120;
+/// How long a used nonce is kept after its proof ended, in seconds: until then a repeat is told to be one.
+const BEWAREN: u64 = 7 * 24 * 60 * 60;
 /// The shortest key, in characters.
 const MIN_SLEUTEL: usize = 32;
 
@@ -16,10 +18,10 @@ pub struct Sleutel {
     sleutel: Vec<u8>,
     /// The name of this server in the proof: a proof for another server does not hold here.
     doel: String,
-    /// When this server started, in unix seconds. The used nonces live in memory, so a proof that may have
-    /// been used before the start is refused: every proof made before the start ends within `VOORUIT` of it.
+    /// When this server started, in unix seconds. The used nonces live in memory, so of a proof made before the
+    /// start (it ends within `VOORUIT` of it) nobody knows whether it was used.
     start: u64,
-    /// The nonces used, each until its proof ends.
+    /// The nonces used, with the end of their proof.
     gebruikt: Mutex<HashMap<String, u64>>,
 }
 
@@ -28,8 +30,8 @@ pub struct Sleutel {
 pub enum Ongeldig {
     KloptNiet,
     Verlopen,
-    /// The server started too short ago to know whether this proof was used.
-    NetGestart,
+    /// From before the start of this server, or too long ago: whether it was used is not known.
+    VanEerder,
     /// Used before: what that first time did is told there, so here nothing is certain.
     Gebruikt,
 }
@@ -43,8 +45,8 @@ impl Ongeldig {
             Self::Verlopen => {
                 "Geweigerd: het bewijs van de goedkeuring is verlopen. Er is niets gewijzigd."
             }
-            Self::NetGestart => {
-                "EB MCP is net opnieuw gestart en neemt deze goedkeuring daarom niet aan. Er is niets gewijzigd."
+            Self::VanEerder => {
+                "Niet uitgevoerd: deze goedkeuring is van voor de laatste start van EB MCP. Of zij toen al is uitgevoerd, is niet zeker. Kijk eerst in e-Boekhouden voordat dit opnieuw wordt geprobeerd."
             }
             Self::Gebruikt => {
                 "Deze goedkeuring is al een keer gebruikt en is niet opnieuw uitgevoerd. Wat de eerste keer deed, staat in die uitkomst; kijk anders in e-Boekhouden voordat dit opnieuw wordt geprobeerd."
@@ -107,17 +109,20 @@ impl Sleutel {
         // Compares in constant time.
         mac.verify_slice(&kreeg).map_err(|_| Ongeldig::KloptNiet)?;
         let tot: u64 = tot.parse().map_err(|_| Ongeldig::KloptNiet)?;
+        let nonce = nonce.to_ascii_lowercase();
+        let mut gebruikt = self.gebruikt.lock().unwrap_or_else(|e| e.into_inner());
+        gebruikt.retain(|_, tot| *tot + BEWAREN >= nu);
+        // Whether it was used comes first: an ended proof may have carried out its change in time.
+        if gebruikt.contains_key(&nonce) {
+            return Err(Ongeldig::Gebruikt);
+        }
+        if tot <= self.start + VOORUIT || tot + BEWAREN < nu {
+            return Err(Ongeldig::VanEerder);
+        }
         if tot <= nu || tot > nu + VOORUIT {
             return Err(Ongeldig::Verlopen);
         }
-        if tot <= self.start + VOORUIT {
-            return Err(Ongeldig::NetGestart);
-        }
-        let mut gebruikt = self.gebruikt.lock().unwrap_or_else(|e| e.into_inner());
-        gebruikt.retain(|_, tot| *tot >= nu);
-        if gebruikt.insert(nonce.to_ascii_lowercase(), tot).is_some() {
-            return Err(Ongeldig::Gebruikt);
-        }
+        gebruikt.insert(nonce, tot);
         Ok(())
     }
 }
@@ -219,8 +224,9 @@ mod tests {
             Err(Ongeldig::Gebruikt)
         );
         assert_eq!(
-            server.claim("{}", "aa", &goed, tot),
-            Err(Ongeldig::Verlopen)
+            server.claim("{}", "aa", &goed, tot + 60),
+            Err(Ongeldig::Gebruikt),
+            "it ended, and it was used"
         );
     }
 
@@ -240,7 +246,7 @@ mod tests {
         let nieuw = Sleutel::new(SLEUTEL, "eboekhouden", nu).unwrap();
         assert_eq!(
             nieuw.claim("{}", "aa", &bewijs(nu + 110), nu + 1),
-            Err(Ongeldig::NetGestart)
+            Err(Ongeldig::VanEerder)
         );
         // One made after the start holds: akkoord lets a proof end 110 seconds after it is made.
         assert_eq!(

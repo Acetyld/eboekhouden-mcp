@@ -342,6 +342,10 @@ impl Lezer {
         let info = self
             .fetch(run, "administratie/accountantinfo", Vec::new())
             .await?;
+        let email = text(&info, "email");
+        if !email.is_empty() {
+            stand::erbij(line("E-mailadres van de accountant", &email));
+        }
         accountant(&info).ok_or_else(|| {
             "Deze administratie is niet aan een accountant gekoppeld; berichten en controle-opdrachten gaan altijd naar de accountant.".to_owned()
         })
@@ -833,6 +837,8 @@ impl EbMcp {
                     args.posten.len()
                 ));
             }
+            // The yes on a card was for these payments together: a file with fewer of them stays here.
+            let minder = stand::nu().is_some() && aantal != args.posten.len() as u64;
             if let Some(bank) = built::field(&answer, "bankKoppel")
                 .and_then(Value::as_str)
                 .filter(|b| !b.is_empty())
@@ -880,7 +886,12 @@ impl EbMcp {
                     ))
                 }
             }
-            if args.naar_bank.unwrap_or(false) {
+            if args.naar_bank.unwrap_or(false) && minder {
+                done["naar_bank"] = json!({
+                    "uitkomst": "niet_verstuurd",
+                    "voor_de_gebruiker": "Er zitten niet precies de goedgekeurde betalingen in. Kijk bij de open posten welke erin zitten en bied het bestand daarna zelf bij de bank aan.",
+                });
+            } else if args.naar_bank.unwrap_or(false) {
                 done["naar_bank"] = match ing_verzending(&answer) {
                     None => json!({
                         "uitkomst": "niet_verstuurd",

@@ -111,6 +111,8 @@ impl Lezer {
         };
         if call.ok() {
             stand.onthoud(path, query, call.json.as_ref().unwrap_or(&Value::Null));
+        } else {
+            stand.mislukte_lezing(call.status);
         }
         call
     }
@@ -130,7 +132,7 @@ impl Lezer {
         let geheugen = || self.geheugen.lock().unwrap_or_else(|e| e.into_inner());
         let bekend = geheugen()
             .get(&key)
-            .filter(|(at, _)| at.elapsed() < ONTHOUDEN)
+            .filter(|(at, _)| at.elapsed() < ONTHOUDEN && stand::nu().is_some_and(|s| s.geheugen))
             .map(|(_, call)| call.clone());
         let call = match bekend {
             Some(call) => call,

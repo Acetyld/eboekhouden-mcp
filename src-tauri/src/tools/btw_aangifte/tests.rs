@@ -603,7 +603,12 @@ impl Harness {
             .unwrap_or_default()
             .to_owned();
         let bekend = (tool == "btwaangifte_betaallink" && fout.contains("geen goedkeuring nodig"))
-            || (["icp_regel_wijzigen", "icp_regel_verwijderen"].contains(&tool)
+            || ([
+                "icp_opgave_wijzigen",
+                "icp_regel_wijzigen",
+                "icp_regel_verwijderen",
+            ]
+            .contains(&tool)
                 && fout == crate::stand::NIET_TIJDENS_VOORBEELD);
         if let Some(kaart) = kaart.filter(|_| !bekend) {
             assert_eq!(kaart["ok"], !is_error, "{tool}: {kaart} against {text}");

@@ -263,6 +263,8 @@ struct Klaar {
     wijziging: Wijziging,
     lezingen: Vec<Lezing>,
     verdwijnt: Vec<(String, String)>,
+    /// Lines only the card has: what the change holds and the approval window does not say.
+    erbij: Vec<approvals::Line>,
     /// Blocks only the card has, and the reads behind them are in `lezingen`.
     extra: Vec<Value>,
     /// The number e-Boekhouden proposed for a new invoice or quote, when the change leaves the number to it.
@@ -273,6 +275,28 @@ struct Klaar {
 fn tekst_van(halt: Halt) -> String {
     match halt {
         Halt::Refused(message) | Halt::Error(message) => message,
+    }
+}
+
+/// Why a change could not be made ready.
+struct Niet {
+    fout: String,
+    /// e-Boekhouden answered every question, and with what it has now this change cannot be made (any more).
+    door_inhoud: bool,
+}
+
+impl From<String> for Niet {
+    fn from(fout: String) -> Self {
+        Self {
+            fout,
+            door_inhoud: false,
+        }
+    }
+}
+
+impl From<&str> for Niet {
+    fn from(fout: &str) -> Self {
+        fout.to_owned().into()
     }
 }
 
@@ -346,9 +370,11 @@ impl EbMcp {
                 Err(fout) => {
                     log::warn!("akkoord_uitvoeren: bewijs geweigerd ({fout:?})");
                     let status = match fout {
-                        // The first time may have gone through.
-                        bewijs::Ongeldig::Gebruikt => Status::Onbekend,
-                        _ => Status::Mislukt,
+                        // It may have gone through before.
+                        bewijs::Ongeldig::Gebruikt | bewijs::Ongeldig::VanEerder => {
+                            Status::Onbekend
+                        }
+                        bewijs::Ongeldig::KloptNiet | bewijs::Ongeldig::Verlopen => Status::Mislukt,
                     };
                     (status, fout.uitleg().to_owned())
                 }
@@ -371,7 +397,10 @@ impl Drop for Wacht {
 
 impl EbMcp {
     async fn voorbeeld(&self, opdracht: &str, stand: &Arc<Stand>) -> Result<Value, String> {
-        let klaar = self.bereid_voor(opdracht, stand).await?;
+        let klaar = self
+            .bereid_voor(opdracht, stand)
+            .await
+            .map_err(|niet| niet.fout)?;
         // The names stand on the card only: what changes is the relatie by its id, which the fingerprint holds.
         let bestand = klaar.run.bestand();
         let afschrift = klaar.run.afschrift();
@@ -379,6 +408,7 @@ impl EbMcp {
         if let Some(id) = klaar.relatie() {
             built.lines.push(line("Relatie", format!("id {id}")));
         }
+        built.lines.extend(klaar.erbij.iter().cloned());
         let namen = stand::met(stand.clone(), self.lezer.namen(&klaar.run, &built.lines)).await;
         let soort = soort(&klaar.actie, klaar.kind);
         let kaart = kaart::maak(kaart::Invoer {
@@ -429,7 +459,7 @@ impl EbMcp {
 
     /// Reads what e-Boekhouden has now and makes the change ready. Nothing goes out: `stand` keeps every request
     /// that is not a read inside, and all this holds is a `Lezer`.
-    async fn bereid_voor(&self, opdracht: &str, stand: &Arc<Stand>) -> Result<Klaar, String> {
+    async fn bereid_voor(&self, opdracht: &str, stand: &Arc<Stand>) -> Result<Klaar, Niet> {
         const VORM: &str =
             "opdracht is geen JSON van de vorm {\"actie\": \"<naam>\", \"gegevens\": {…}}";
         #[derive(Deserialize)]
@@ -451,10 +481,8 @@ impl EbMcp {
             })?;
         crate::lenient::fit(&mut gegevens, &route.attr.input_schema);
         // The tool would leave a field it does not know aside; on a card that must not go by in silence.
-        if let Some(Value::Object(velden)) = route.attr.input_schema.get("properties")
-            && let Some(vreemd) = gegevens.keys().find(|naam| !velden.contains_key(*naam))
-        {
-            return Err(format!("{actie} kent het veld {vreemd:?} niet."));
+        if let Some(vreemd) = crate::lenient::unknown_field(&gegevens, &route.attr.input_schema) {
+            return Err(format!("{actie} kent het veld {vreemd:?} niet.").into());
         }
         if self.state.is_updating() {
             return Err(
@@ -463,10 +491,20 @@ impl EbMcp {
             );
         }
         let gegevens = Value::Object(gegevens);
-        let account = pick_account(
+        let mut account = pick_account(
             self.state.accounts.list(),
             gegevens.get("account").and_then(Value::as_str),
         )?;
+        if !stand.geheugen {
+            // To carry out: a session that expired is signed in first, and the account read after it, because the
+            // sign-in says in which books it is.
+            self.state.wek(account.id).await;
+            account = self
+                .state
+                .accounts
+                .get(account.id)
+                .ok_or("Dit account staat niet meer in EB MCP.")?;
+        }
         let mogelijk = [Kind::of(&actie, false), Kind::of(&actie, true)];
         if mogelijk
             .iter()
@@ -478,7 +516,8 @@ impl EbMcp {
                 mogelijk[0],
                 self.state.headless(),
             )
-            .unwrap_or_default());
+            .unwrap_or_default()
+            .into());
         }
         let run = Arc::new(Run {
             // No entry in the request log.
@@ -502,11 +541,17 @@ impl EbMcp {
                     "Hiervoor is geen goedkeuring nodig: er hoeft niets te veranderen. Roep {actie} rechtstreeks aan."
                 )));
             };
-            let extra = self.lezer.extra(&run, &actie, &wijziging.built).await?;
+            let extra = self
+                .lezer
+                .extra(&run, &actie, &gegevens, &wijziging.built)
+                .await?;
             Ok((wijziging, extra))
         })
         .await;
-        let (wijziging, extra) = gemaakt.map_err(tekst_van)?;
+        let (wijziging, extra) = gemaakt.map_err(|halt| Niet {
+            fout: tekst_van(halt),
+            door_inhoud: !stand.storing(),
+        })?;
         let kind = Kind::of(&actie, wijziging.heavier);
         // Read again, as `approve` does: the rights may have changed while this was prepared.
         let rechten = self
@@ -516,9 +561,11 @@ impl EbMcp {
             .map(|a| a.rights)
             .ok_or("Dit account staat niet meer in EB MCP. Er is niets gewijzigd.")?;
         if let Some(message) = refusal(&run.account.label, rechten, kind, self.state.headless()) {
-            return Err(message);
+            return Err(message.into());
         }
         let lezingen = stand.lezingen();
+        let mut erbij = stand.erbij();
+        erbij.extend(html_regels(&actie, &wijziging.built, &lezingen));
         let mut klaar = Klaar {
             volgend_nummer: volgend_nummer(&actie, &gegevens, &lezingen),
             actie,
@@ -528,6 +575,7 @@ impl EbMcp {
             wijziging,
             lezingen,
             verdwijnt: stand.verdwenen(),
+            erbij,
             extra,
             vingerafdruk: String::new(),
         };
@@ -590,9 +638,16 @@ impl EbMcp {
         };
         let klaar = match klaar {
             Ok(klaar) => klaar,
-            Err(fout) => {
+            Err(Niet { fout, door_inhoud }) => {
                 log::info!("akkoord_uitvoeren: niet voorbereid");
-                return (Status::Mislukt, format!("{fout} Er is niets gewijzigd."));
+                // It could be made ready for the card: what stands in its way now came after that.
+                let status = if door_inhoud {
+                    Status::Gewijzigd
+                } else {
+                    Status::Mislukt
+                };
+                let fout = fout.trim_end_matches('.');
+                return (status, format!("{fout}. Er is niets gewijzigd."));
             }
         };
         let kort = &klaar.vingerafdruk[..8];
@@ -710,9 +765,30 @@ const KIJK_EERST: &str = "Of dit in e-Boekhouden is uitgevoerd, is niet zeker. K
 
 /// What did not come of a change that is done.
 fn opmerking(data: &Value) -> Option<String> {
-    missed(data)
-        .or_else(|| afschrift::missed(data))
-        .or_else(|| not_sent_to_bank(data))
+    // A payment file with fewer payments than asked for, and write-offs that did not go through.
+    let aantal = data
+        .get("let_op_aantal")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let fouten: Vec<&str> = data
+        .get("fouten")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let fouten = (!fouten.is_empty()).then(|| format!("Niet gelukt: {}", fouten.join("; ")));
+    let alles: Vec<String> = [
+        aantal,
+        fouten,
+        missed(data),
+        afschrift::missed(data),
+        not_sent_to_bank(data),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    (!alles.is_empty()).then(|| alles.join(" "))
 }
 
 /// How a change ended, from what the tool made of it and from what e-Boekhouden answered to each request. Only
@@ -781,6 +857,8 @@ fn resultaatregels(data: &Value) -> Vec<String> {
         ("regels_ingelezen", "Regels ingelezen"),
         ("countMutatie", "Geboekte mutaties"),
         ("countErrors", "Niet gelukt"),
+        ("gevraagd", "Betalingen gevraagd"),
+        ("aantal", "Betalingen in het bestand"),
         ("let_op", "Let op"),
     ];
     let mut uit = Vec::new();
@@ -802,11 +880,11 @@ fn resultaatregels(data: &Value) -> Vec<String> {
 
 /// At most `max` characters, and it says so when something fell off.
 fn hooguit(tekst: &str, max: usize) -> String {
-    if tekst.chars().count() <= max {
+    if kaart::lengte(tekst) <= max {
         return tekst.to_owned();
     }
     const ROND: &str = "… (de rest staat bij akkoord_status)";
-    let begin: String = tekst.chars().take(max - ROND.chars().count()).collect();
+    let begin = kaart::eerste(tekst, max - kaart::lengte(ROND));
     format!("{begin}{ROND}")
 }
 
@@ -892,7 +970,7 @@ impl Klaar {
                 .iter()
                 .cloned()
                 .map(|mut l| {
-                    if l.value == *nummer {
+                    if l.value == *nummer && is_nummer(&l.label) {
                         l.value = format!("het eerstvolgende vrije nummer, nu {nummer}");
                     }
                     l
@@ -913,6 +991,7 @@ impl Klaar {
         let regels: Vec<Value> = built
             .lines
             .iter()
+            .chain(&self.erbij)
             .map(|l| json!([l.label, l.value, l.oud, l.nieuw]))
             .collect();
         let mut alles = json!({
@@ -939,22 +1018,115 @@ impl Klaar {
     }
 }
 
-/// Takes the proposed number out: a value that is the number, and the number as a word in a title.
-fn zonder_nummer(value: &mut Value, nummer: &str) {
-    match value {
-        Value::String(tekst) => {
-            if tekst == nummer {
-                *tekst = "volgend nummer".to_owned();
-            } else if let Some((voor, na)) = tekst.split_once(nummer)
-                && ["Factuur ", "Offerte "].contains(&voor)
-            {
-                *tekst = format!("{voor}volgend nummer{na}");
+/// Whether a field or a line holds the number of the invoice or quote itself.
+fn is_nummer(naam: &str) -> bool {
+    ["nummer", "factuurnummer", "offertenummer"].contains(&naam.to_lowercase().as_str())
+}
+
+/// Takes the proposed number out of what the change says about itself: the field and the line with the number, and
+/// the number in the title. The same text anywhere else stays.
+fn zonder_nummer(alles: &mut Value, nummer: &str) {
+    fn verzoek(value: &mut Value, nummer: &str) {
+        match value {
+            Value::Array(items) => items.iter_mut().for_each(|v| verzoek(v, nummer)),
+            Value::Object(fields) => {
+                for (naam, waarde) in fields {
+                    if is_nummer(naam) && waarde.as_str() == Some(nummer) {
+                        *waarde = json!("volgend nummer");
+                    } else {
+                        verzoek(waarde, nummer);
+                    }
+                }
             }
+            _ => {}
         }
-        Value::Array(items) => items.iter_mut().for_each(|v| zonder_nummer(v, nummer)),
-        Value::Object(fields) => fields.values_mut().for_each(|v| zonder_nummer(v, nummer)),
-        _ => {}
     }
+    verzoek(&mut alles["verzoek"], nummer);
+    for regel in alles["regels"].as_array_mut().into_iter().flatten() {
+        if regel[0].as_str().is_some_and(is_nummer) && regel[1].as_str() == Some(nummer) {
+            regel[1] = json!("volgend nummer");
+        }
+    }
+    let titel = alles["titel"].as_str().and_then(|titel| {
+        let (voor, na) = titel.split_once(nummer)?;
+        ["Factuur ", "Offerte "]
+            .contains(&voor)
+            .then(|| format!("{voor}volgend nummer{na}"))
+    });
+    if let Some(titel) = titel {
+        alles["titel"] = json!(titel);
+    }
+}
+
+/// What an HTML text in the change holds and its plain words on the card do not show: where a link or an image
+/// leads, and anything a mail program may show in another way than it is written.
+fn html_regels(actie: &str, built: &Built, lezingen: &[Lezing]) -> Vec<approvals::Line> {
+    fn teksten<'a>(naam: &'a str, value: &'a Value, uit: &mut Vec<(&'a str, &'a str)>) {
+        match value {
+            Value::String(tekst) => uit.push((naam, tekst)),
+            Value::Array(items) => items.iter().for_each(|v| teksten(naam, v, uit)),
+            Value::Object(fields) => fields.iter().for_each(|(n, v)| teksten(n, v, uit)),
+            _ => {}
+        }
+    }
+    let mut nieuw = Vec::new();
+    teksten("", &built.body, &mut nieuw);
+    let mut oud = Vec::new();
+    for lezing in lezingen {
+        // Only a record that is edited has an old text. What a template gives a mail goes out as it is.
+        if actie.ends_with("_wijzigen") {
+            teksten("", &lezing.json, &mut oud);
+        }
+        // e-Boekhouden takes the text of a reminder from the template itself.
+        if actie == "aanmaning_versturen" && lezing.path.starts_with("aanmaansjabloon/") {
+            teksten("", &lezing.json["tekstEmail"], &mut nieuw);
+        }
+    }
+    let mut uit: Vec<approvals::Line> = Vec::new();
+    for (naam, tekst) in nieuw {
+        if !tekst.contains('<') || oud.contains(&(naam, tekst)) {
+            continue;
+        }
+        let was = oud
+            .iter()
+            .find(|(n, t)| *n == naam && !naam.is_empty() && !t.trim().is_empty())
+            .map(|(_, t)| *t);
+        let (links, eerst) = (targets(tekst), was.and_then(targets));
+        const LINKS: &str = "Links en afbeeldingen in het bericht";
+        if links != eerst && !built.lines.iter().any(|l| l.label == LINKS) {
+            let nu = links.unwrap_or_else(|| "geen".to_owned());
+            uit.push(match was {
+                Some(_) => line(LINKS, nu).was(eerst.unwrap_or_else(|| "geen".to_owned())),
+                None => line(LINKS, nu),
+            });
+        }
+        if verbergt(tekst) {
+            uit.push(line("Het bericht met zijn opmaak (html)", tekst));
+        }
+    }
+    uit.dedup();
+    uit
+}
+
+/// Whether the plain words of an HTML text may differ from what a reader gets to see: a `<` that opens no tag, a
+/// comment, a style, or a tag that is no plain markup.
+fn verbergt(html: &str) -> bool {
+    const GEWOON: &[&str] = &[
+        "a", "b", "br", "div", "em", "h1", "h2", "h3", "h4", "hr", "i", "img", "li", "ol", "p",
+        "span", "strong", "table", "tbody", "td", "th", "thead", "tr", "u", "ul",
+    ];
+    html.split('<').skip(1).any(|deel| {
+        let Some((tag, _)) = deel.split_once('>') else {
+            return true;
+        };
+        let tag = tag.trim_start_matches('/').to_lowercase();
+        let naam: String = tag
+            .chars()
+            .take_while(char::is_ascii_alphanumeric)
+            .collect();
+        !GEWOON.contains(&naam.as_str())
+            || ["style", "hidden", "class"].iter().any(|w| tag.contains(w))
+    })
 }
 
 /// What of the answers belongs in the fingerprint. A record that was read whole (its path names an id) counts
@@ -1111,18 +1283,102 @@ impl Lezer {
         namen
     }
 
-    /// The list behind a change in bulk whose tool only knows a count.
-    async fn extra(&self, run: &Run, actie: &str, built: &Built) -> Result<Vec<Value>, Halt> {
-        let mut lijst = Vec::new();
-        let (path, limit) = match actie {
-            "importregels_verwerken" => ("import/gridtable", 2_000),
-            "abonnementen_factureren" => ("abonnement/gridtable", MAX_ROWS),
-            _ => return Ok(lijst),
-        };
+    /// What the card needs and the tool itself does not read: the lines of an invoice or quote that is booked or
+    /// sent, and the list behind a change in bulk. All of it counts in the fingerprint.
+    async fn extra(
+        &self,
+        run: &Run,
+        actie: &str,
+        gegevens: &Value,
+        built: &Built,
+    ) -> Result<Vec<Value>, Halt> {
+        let id = gegevens.get("id").and_then(Value::as_u64);
+        match actie {
+            "factuur_verwerken" => {
+                let id = id.unwrap_or_default();
+                // The date, the relatie and the texts: the list the tool reads has only a part of them.
+                self.fetch(run, &format!("factuur/{id}"), Vec::new())
+                    .await?;
+                self.factuurregels(run, &[id]).await
+            }
+            "factuur_mailen" | "peppol_versturen" => {
+                self.factuurregels(run, &[id.unwrap_or_default()]).await
+            }
+            "facturen_mailen" => {
+                let ids: Vec<u64> = gegevens["ids"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_u64)
+                    .collect();
+                self.factuurregels(run, &ids).await
+            }
+            "offerte_mailen" => {
+                let id = id.unwrap_or_default();
+                let regels = self
+                    .fetch(
+                        run,
+                        &format!("offerteregel/getbyofferteid/{id}"),
+                        Vec::new(),
+                    )
+                    .await?;
+                regeltabel(&[(id, regels)])
+            }
+            "aanmaning_versturen" if gegevens["facturen_als_bijlage"] == json!(true) => {
+                Ok(vec![let_op(
+                    "De facturen gaan mee zoals ze bij het versturen in e-Boekhouden staan. Wat erin staat, vergelijkt EB MCP hier niet.",
+                )])
+            }
+            "afschrift_inlezen" => {
+                let mut lijst = vec![let_op(
+                    "Na het inlezen boekt e-Boekhouden meteen elke bankregel die bij een automatische importregel past. Welke dat zijn, kiest e-Boekhouden. De importregels staan hieronder.",
+                )];
+                lijst.extend(self.importregels_tabel(run).await?);
+                Ok(lijst)
+            }
+            "importregels_verwerken" => {
+                let regels: Vec<Vec<String>> = self
+                    .hele_lijst(run, "import/gridtable", 2_000)
+                    .await?
+                    .iter()
+                    .map(|rij| {
+                        vec![
+                            dag(rij, &["mutdatum"]),
+                            kaart::cel(&woord(rij, &["mutomschrijving"])),
+                            geld(rij, &["mutbedrag"]),
+                        ]
+                    })
+                    .collect();
+                let totaal = samen(regels.len(), "bankregels", 3);
+                // The tool counts them with another call.
+                let geteld = built.lines.first().map(|l| l.value.as_str());
+                let mut lijst = Vec::new();
+                if geteld != Some(regels.len().to_string().as_str()) {
+                    lijst.push(let_op(&format!(
+                        "e-Boekhouden telt {} niet verwerkte bankregels en geeft er {} in de lijst hieronder.",
+                        geteld.unwrap_or("een onbekend aantal"),
+                        regels.len()
+                    )));
+                }
+                lijst.extend(kaart::tabellen(
+                    &["Bankregel", "Omschrijving", "Bedrag"],
+                    regels,
+                    totaal,
+                ));
+                lijst.extend(self.importregels_tabel(run).await?);
+                Ok(lijst)
+            }
+            "abonnementen_factureren" => self.abonnementen_tabel(run, gegevens, built).await,
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    /// Every row of a list, page by page.
+    async fn hele_lijst(&self, run: &Run, path: &str, limit: u32) -> Result<Vec<Value>, Halt> {
         let mut rijen: Vec<Value> = Vec::new();
-        for pagina in 0..50 {
+        for _ in 0..25 {
             let query = vec![
-                ("offset".to_owned(), (pagina * limit).to_string()),
+                ("offset".to_owned(), rijen.len().to_string()),
                 ("limit".to_owned(), limit.to_string()),
                 ("orderBy".to_owned(), String::new()),
                 ("sortDirection".to_owned(), String::new()),
@@ -1132,52 +1388,120 @@ impl Lezer {
                 .get("data")
                 .and_then(Value::as_array)
                 .cloned()
-                .unwrap_or_default();
-            let laatste = nieuw.len() < limit as usize;
+                .ok_or_else(|| onleesbaar(path))?;
+            let totaal = blad.get("rowCount").and_then(Value::as_u64);
+            let leeg = nieuw.is_empty();
+            let vol = nieuw.len() >= limit as usize;
             rijen.extend(nieuw);
-            if laatste {
-                break;
+            match totaal {
+                _ if leeg => return Ok(rijen),
+                Some(totaal) if rijen.len() as u64 >= totaal => return Ok(rijen),
+                None if !vol => return Ok(rijen),
+                _ => {}
             }
         }
-        if actie == "importregels_verwerken" {
-            let regels: Vec<Vec<String>> = rijen
-                .iter()
-                .map(|rij| {
-                    vec![
-                        dag(rij, &["mutdatum"]),
-                        kaart::cel(&woord(rij, &["mutomschrijving"])),
-                        geld(rij, &["mutbedrag"]),
-                    ]
-                })
-                .collect();
-            let totaal = vec![
-                "Samen".to_owned(),
-                format!("{} regels", regels.len()),
-                String::new(),
-            ];
-            lijst.extend(kaart::tabellen(
-                &["Bankregel", "Omschrijving", "Bedrag"],
-                regels,
-                totaal,
-            ));
-            return Ok(lijst);
+        Err(Halt::Error(
+            "Deze lijst is te lang om hier helemaal te laten zien. Doe dit in e-Boekhouden zelf."
+                .into(),
+        ))
+    }
+
+    /// The lines of invoices that are booked or sent as they are now.
+    async fn factuurregels(&self, run: &Run, ids: &[u64]) -> Result<Vec<Value>, Halt> {
+        // Each invoice takes up to four reads, and e-Boekhouden gets sixty a minute.
+        const HOOGSTENS: usize = 12;
+        if ids.len() > HOOGSTENS {
+            return Err(Halt::Error(format!(
+                "Op één kaart passen hoogstens {HOOGSTENS} facturen. Zet de andere op een volgende kaart."
+            )));
         }
-        // e-Boekhouden takes the subscriptions whose date comes first: as many as the count it gave.
+        let mut alles = Vec::with_capacity(ids.len());
+        for id in ids {
+            let query = vec![("factid".to_owned(), id.to_string())];
+            alles.push((*id, self.fetch(run, "factuuritem/griditems", query).await?));
+        }
+        regeltabel(&alles)
+    }
+
+    async fn importregels_tabel(&self, run: &Run) -> Result<Vec<Value>, Halt> {
+        let regels: Vec<Vec<String>> = self
+            .hele_lijst(run, "importregel/gridtable", 500)
+            .await?
+            .iter()
+            .map(|rij| {
+                let cel = |naam: &str| gelijk(rij, naam).and_then(scalair).unwrap_or_default();
+                let bedrag = |naam: &str| {
+                    gelijk(rij, naam)
+                        .and_then(Value::as_f64)
+                        .filter(|b| *b != 0.0)
+                        .map(kaart::bedrag)
+                };
+                let mut zoekt: Vec<String> =
+                    [cel("bijaf"), cel("omschrijving"), cel("omschrijving2")]
+                        .into_iter()
+                        .filter(|t| !t.is_empty())
+                        .collect();
+                zoekt.extend(bedrag("bedragvan").map(|b| format!("vanaf {b}")));
+                zoekt.extend(bedrag("bedragtot").map(|b| format!("tot {b}")));
+                if zoekt.is_empty() {
+                    zoekt.push(format!("importregel {}", cel("id")));
+                }
+                vec![
+                    kaart::cel(&zoekt.join(", ")),
+                    kaart::cel(&cel("mutatiesoort")),
+                    kaart::cel(&cel("tegenrekening")),
+                ]
+            })
+            .collect();
+        if regels.is_empty() {
+            return Ok(vec![let_op("Er zijn nu geen automatische importregels.")]);
+        }
+        let totaal = samen(regels.len(), "importregels", 3);
+        Ok(kaart::tabellen(
+            &["Importregel zoekt op", "Boekt als", "Tegenrekening"],
+            regels,
+            totaal,
+        ))
+    }
+
+    /// The subscriptions that get an invoice. e-Boekhouden only gives their number, so they are worked out from
+    /// their dates, and there is only a card when exactly one reading of its window gives that number.
+    async fn abonnementen_tabel(
+        &self,
+        run: &Run,
+        gegevens: &Value,
+        built: &Built,
+    ) -> Result<Vec<Value>, Halt> {
         const DATUM: &[&str] = &["expiratie", "prolongatie"];
+        let rijen = self
+            .hele_lijst(run, "abonnement/gridtable", MAX_ROWS)
+            .await?;
         let aantal: usize = built
             .title
             .split_whitespace()
             .find_map(|woord| woord.parse().ok())
             .unwrap_or(0);
-        rijen.sort_by_key(|rij| woord(rij, DATUM));
-        let bruikbaar = rijen.len() >= aantal && rijen.iter().all(|r| !woord(r, DATUM).is_empty());
-        if !bruikbaar {
-            lijst.push(json!({"soort": "let", "tekst": "EB MCP kan hier niet laten zien welke abonnementen dit zijn. Kijk eerst in e-Boekhouden bij Facturen > Abonnementen."}));
-            return Ok(lijst);
-        }
-        let regels: Vec<Vec<String>> = rijen
+        let (y, m, d) = today();
+        let vandaag = chrono::NaiveDate::from_ymd_opt(y, m, d);
+        let tot = vandaag.and_then(|dag| match gegevens["venster"].as_str() {
+            None | Some("verlopen") => Some(dag),
+            Some("week") => dag.checked_add_days(chrono::Days::new(7)),
+            Some("twee_weken") => dag.checked_add_days(chrono::Days::new(14)),
+            Some("maand") => dag.checked_add_months(chrono::Months::new(1)),
+            Some("twee_maanden") => dag.checked_add_months(chrono::Months::new(2)),
+            Some(_) => None,
+        });
+        let keuze = tot
+            .zip(vandaag)
+            .and_then(|(tot, vandaag)| welke_abonnementen(&rijen, DATUM, vandaag, tot, aantal))
+            .ok_or_else(|| {
+                Halt::Error(
+                    "EB MCP kan niet met zekerheid laten zien welke abonnementen een factuur krijgen, dus hier komt geen kaart voor. Doe dit in e-Boekhouden zelf, bij Facturen > Abonnementen."
+                        .into(),
+                )
+            })?;
+        let regels: Vec<Vec<String>> = keuze
             .iter()
-            .take(aantal)
             .map(|rij| {
                 vec![
                     kaart::cel(&woord(rij, &["nummer", "naam"])),
@@ -1187,13 +1511,10 @@ impl Lezer {
                 ]
             })
             .collect();
-        let totaal = vec![
-            "Samen".to_owned(),
-            format!("{} abonnementen", regels.len()),
-            String::new(),
-            String::new(),
-        ];
-        lijst.push(json!({"soort": "let", "tekst": "Deze abonnementen leidt EB MCP af uit hun prolongatiedatum. e-Boekhouden kiest ze zelf op het moment van uitvoeren."}));
+        let totaal = samen(regels.len(), "abonnementen", 4);
+        let mut lijst = vec![let_op(
+            "Deze abonnementen leidt EB MCP af uit hun prolongatiedatum, en hun aantal klopt met dat van e-Boekhouden. e-Boekhouden kiest ze zelf op het moment van uitvoeren.",
+        )];
         lijst.extend(kaart::tabellen(
             &["Abonnement", "Relatie", "Prolongatiedatum", "Bedrag"],
             regels,
@@ -1201,6 +1522,136 @@ impl Lezer {
         ));
         Ok(lijst)
     }
+}
+
+fn let_op(tekst: &str) -> Value {
+    json!({"soort": "let", "tekst": tekst})
+}
+
+fn onleesbaar(path: &str) -> Halt {
+    Halt::Error(format!(
+        "e-Boekhouden gaf {path} in een onbekende vorm terug"
+    ))
+}
+
+/// The line under a table of `breed` columns.
+fn samen(aantal: usize, wat: &str, breed: usize) -> Vec<String> {
+    let mut totaal = vec![String::new(); breed];
+    totaal[0] = "Samen".to_owned();
+    totaal[1] = format!("{aantal} {wat}");
+    totaal
+}
+
+/// The subscriptions whose date falls in the window: before or on its last day, with or without the ones that
+/// expired already. Those four readings must leave one set of the size e-Boekhouden counted.
+fn welke_abonnementen<'a>(
+    rijen: &'a [Value],
+    datum: &[&str],
+    vandaag: chrono::NaiveDate,
+    tot: chrono::NaiveDate,
+    aantal: usize,
+) -> Option<Vec<&'a Value>> {
+    let mut met_dag = Vec::with_capacity(rijen.len());
+    for rij in rijen {
+        let (y, m, d) = parse_date(woord(rij, datum).get(..10)?).ok()?;
+        // One that is set to get no invoice for now.
+        if gelijk(rij, "geenfactuur").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        met_dag.push((chrono::NaiveDate::from_ymd_opt(y, m, d)?, rij));
+    }
+    met_dag.sort_by_key(|(dag, _)| *dag);
+    let mut gevonden: Option<Vec<&Value>> = None;
+    for (met_verlopen, tot_en_met) in [(true, true), (true, false), (false, true), (false, false)] {
+        let keuze: Vec<&Value> = met_dag
+            .iter()
+            .filter(|(dag, _)| {
+                (*dag < tot || tot_en_met && *dag == tot) && (met_verlopen || *dag >= vandaag)
+            })
+            .map(|(_, rij)| *rij)
+            .collect();
+        if keuze.len() != aantal {
+            continue;
+        }
+        match &gevonden {
+            Some(eerder) if *eerder != keuze => return None,
+            _ => gevonden = Some(keuze),
+        }
+    }
+    gevonden
+}
+
+/// The lines of invoices or quotes in one table. The account of a line is named when the change read the accounts.
+fn regeltabel(alles: &[(u64, Value)]) -> Result<Vec<Value>, Halt> {
+    let rekeningen: HashMap<u64, String> = stand::nu()
+        .map(|stand| stand.lezingen())
+        .unwrap_or_default()
+        .into_iter()
+        .find(|l| l.path == "grootboekrekening/gridtable")
+        .map(|l| named_rows(l.json))
+        .and_then(|grid| grid.get("data").and_then(Value::as_array).cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|rij| {
+            let id = gelijk(rij, "id")?.as_u64()?;
+            let tekst = |naam: &str| gelijk(rij, naam).and_then(scalair).unwrap_or_default();
+            Some((id, format!("{} {}", tekst("code"), tekst("omschrijving"))))
+        })
+        .collect();
+    let mut rijen = Vec::new();
+    for (nr, (_, regels)) in alles.iter().enumerate() {
+        let regels = named_rows(regels.clone());
+        let regels = regels
+            .as_array()
+            .or_else(|| regels.get("data").and_then(Value::as_array))
+            .ok_or_else(|| onleesbaar("de regels"))?;
+        for regel in regels {
+            let getal = |naam: &str| gelijk(regel, naam).and_then(Value::as_f64);
+            let tekst = |naam: &str| gelijk(regel, naam).and_then(scalair);
+            let mut wat = tekst("omschrijving").unwrap_or_default();
+            if alles.len() > 1 {
+                wat = format!("Factuur {} van deze kaart: {wat}", nr + 1);
+            }
+            if let Some(korting) = getal("korting").filter(|k| *k != 0.0) {
+                let perc = gelijk(regel, "kortingisperc").and_then(Value::as_bool) == Some(true);
+                wat.push_str(&if perc {
+                    format!(" (korting {korting} %)")
+                } else {
+                    format!(" (korting {})", kaart::bedrag(korting))
+                });
+            }
+            let rekening = gelijk(regel, "grootboekid").and_then(Value::as_u64);
+            let rekening = rekening.map_or_else(String::new, |id| {
+                rekeningen
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| format!("rekening-id {id}"))
+            });
+            rijen.push(vec![
+                kaart::cel(&wat),
+                tekst("aantal").unwrap_or_default().replace('.', ","),
+                getal("prijsexcl").map(kaart::bedrag).unwrap_or_default(),
+                tekst("btw")
+                    .or_else(|| tekst("btwcode"))
+                    .unwrap_or_default(),
+                kaart::cel(&rekening),
+            ]);
+        }
+    }
+    let totaal = samen(rijen.len(), "regels", 5);
+    Ok(kaart::tabellen(
+        &["Regel", "Aantal", "Prijs excl. btw", "Btw", "Rekening"],
+        rijen,
+        totaal,
+    ))
+}
+
+/// The field with exactly this name, whatever its capitals.
+fn gelijk<'a>(rij: &'a Value, naam: &str) -> Option<&'a Value> {
+    rij.as_object()?
+        .iter()
+        .find(|(veld, waarde)| veld.to_lowercase() == naam && !waarde.is_null())
+        .map(|(_, waarde)| waarde)
 }
 
 /// The first field of a row whose name has one of these words in it.

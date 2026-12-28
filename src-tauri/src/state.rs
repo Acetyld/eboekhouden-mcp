@@ -387,7 +387,7 @@ impl AppState {
         account_id: Uuid,
         path: &str,
     ) -> Result<SessionCookies, Box<(ApiCall, String)>> {
-        let session = self.sessions.read().unwrap().get(&account_id).cloned();
+        let session = self.sessie(account_id);
         let label = session
             .as_ref()
             .map(|s| s.label.clone())
@@ -499,12 +499,9 @@ impl AppState {
     ) -> (ApiCall, Option<crate::ebapi::ClassicPage>) {
         let path = format!("bh/{page}");
         let key = self
-            .sessions
-            .read()
-            .unwrap()
-            .get(&account_id)
+            .sessie(account_id)
             .filter(|s| !s.expired)
-            .map(|s| s.key.clone());
+            .map(|s| s.key);
         match self.session_cookies(account_id, &path) {
             Err(refused) => {
                 let (call, label) = *refused;
@@ -564,7 +561,7 @@ impl AppState {
         parent: Option<u64>,
         client: &str,
     ) -> ApiCall {
-        let session = self.sessions.read().unwrap().get(&account_id).cloned();
+        let session = self.sessie(account_id);
         let label = session
             .as_ref()
             .map(|s| s.label.clone())
@@ -632,6 +629,24 @@ impl AppState {
         call
     }
 
+    /// The session a call of this account goes in. A call of `akkoord` stays in the session it began in: one that
+    /// was signed in meanwhile may be in other books than the ones on the card.
+    fn sessie(&self, account_id: Uuid) -> Option<Session> {
+        let session = self.sessions.read().unwrap().get(&account_id).cloned()?;
+        match crate::stand::nu() {
+            Some(stand) if !stand.zelfde_sessie(&session.key) => None,
+            _ => Some(session),
+        }
+    }
+
+    /// Signs in once more when the session expired, before `akkoord_uitvoeren` prepares its change. From there on
+    /// nothing signs in (`revive`), so what is prepared and what goes out are in the same session.
+    pub async fn wek(&self, account_id: Uuid) {
+        if self.is_expired(account_id) {
+            self.revive(account_id).await;
+        }
+    }
+
     fn is_expired(&self, account_id: Uuid) -> bool {
         self.sessions
             .read()
@@ -649,6 +664,10 @@ impl AppState {
     /// comes meanwhile waits for that same one), and one try per `REVIVE_EVERY`.
     async fn revive(&self, account_id: Uuid) -> bool {
         if !self.is_expired(account_id) || self.is_updating() {
+            return false;
+        }
+        // A preview only reads, and a change goes out in the session it was prepared in.
+        if crate::stand::nu().is_some() {
             return false;
         }
         // Listening starts first, so the end of a sign-in that is about to finish is heard.
@@ -687,7 +706,7 @@ impl AppState {
         parent: Option<u64>,
         client: &str,
     ) -> ApiCall {
-        let session = self.sessions.read().unwrap().get(&account_id).cloned();
+        let session = self.sessie(account_id);
         let label = session
             .as_ref()
             .map(|s| s.label.clone())
@@ -739,7 +758,7 @@ impl AppState {
         parent: Option<u64>,
         client: &str,
     ) -> Result<serde_json::Value, String> {
-        let session = self.sessions.read().unwrap().get(&account_id).cloned();
+        let session = self.sessie(account_id);
         let label = session
             .as_ref()
             .map(|s| s.label.clone())

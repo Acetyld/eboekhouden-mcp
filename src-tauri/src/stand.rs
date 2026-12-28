@@ -9,10 +9,12 @@
 //! - Nothing of the call goes into the request log (reqlog.rs): what a preview holds may not stay behind.
 
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde_json::Value;
 
+use crate::approvals::Line;
 use crate::ebapi::ApiCall;
 
 tokio::task_local! {
@@ -111,6 +113,12 @@ pub struct Stand {
     schrijvingen: Mutex<Vec<Afloop>>,
     /// What the record has now and loses, by its name on the card.
     verdwijnt: Mutex<Vec<(String, String)>>,
+    /// What the change holds and its own lines do not say.
+    erbij: Mutex<Vec<Line>>,
+    /// The session the call began in.
+    sessie: Mutex<Option<String>>,
+    /// A read got no usable answer, so what was prepared says nothing about what e-Boekhouden has.
+    storing: AtomicBool,
 }
 
 fn open<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -125,6 +133,9 @@ impl Stand {
             lezingen: Mutex::default(),
             schrijvingen: Mutex::default(),
             verdwijnt: Mutex::default(),
+            erbij: Mutex::default(),
+            sessie: Mutex::default(),
+            storing: AtomicBool::new(false),
         })
     }
 
@@ -147,6 +158,26 @@ impl Stand {
 
     pub fn verdwenen(&self) -> Vec<(String, String)> {
         open(&self.verdwijnt).clone()
+    }
+
+    pub fn erbij(&self) -> Vec<Line> {
+        open(&self.erbij).clone()
+    }
+
+    /// Whether this is the session the call began in; the first one it asks for is.
+    pub fn zelfde_sessie(&self, key: &str) -> bool {
+        open(&self.sessie).get_or_insert_with(|| key.to_owned()) == key
+    }
+
+    /// Notes a read without a usable answer: no connection, no session, too busy or a fault of the server.
+    pub fn mislukte_lezing(&self, status: u16) {
+        if matches!(status, 0..=399 | 401 | 408 | 429 | 500..) {
+            self.storing.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub fn storing(&self) -> bool {
+        self.storing.load(Ordering::Relaxed)
     }
 
     pub fn onthoud(&self, path: &str, query: &[(String, String)], json: &Value) {
@@ -175,6 +206,13 @@ pub fn nu() -> Option<Arc<Stand>> {
 pub fn verdwijnt(wat: &str, oud: &str) {
     if let Some(stand) = nu() {
         open(&stand.verdwijnt).push((wat.to_owned(), oud.to_owned()));
+    }
+}
+
+/// Tells the card what a change holds that its lines in the approval window do not say.
+pub fn erbij(line: Line) {
+    if let Some(stand) = nu() {
+        open(&stand.erbij).push(line);
     }
 }
 
@@ -269,11 +307,11 @@ impl Onderweg {
 fn afloop(call: &ApiCall, verbonden: bool) -> Afloop {
     match call.status {
         _ if !verbonden => Afloop::Geweigerd,
-        200..=299 if call.json == Some(Value::Bool(false)) => Afloop::Geweigerd,
+        // Some of e-Boekhouden's own screens take this for a refusal and others for no confirmation.
+        200..=299 if call.json == Some(Value::Bool(false)) => Afloop::Onzeker,
         200..=299 if call.error.is_none() => Afloop::Gelukt,
-        // 408: e-Boekhouden stopped waiting, which says nothing about what it did.
-        408 => Afloop::Onzeker,
-        300..=499 => Afloop::Geweigerd,
+        // The same answers the tools take for a certain "no". Any other says nothing about what it did.
+        300..=399 | 400 | 401 | 403 | 404 | 429 => Afloop::Geweigerd,
         _ => Afloop::Onzeker,
     }
 }
@@ -422,6 +460,8 @@ mod tests {
         };
         let mut gezien = 0;
         for bron in BRONNEN {
+            // A checkout on Windows has other line ends.
+            let bron = bron.replace("\r\n", "\n");
             let bron = bron.split("#[cfg(test)]\nmod ").next().unwrap();
             let bron = bron.split("fn server_instructions(").next().unwrap();
             // Every odd piece between quotes on a line is a text.
@@ -467,7 +507,7 @@ mod tests {
         assert_eq!(afloop(&call(204, None, None), true), Afloop::Gelukt);
         assert_eq!(
             afloop(&call(200, Some(Value::Bool(false)), None), true),
-            Afloop::Geweigerd
+            Afloop::Onzeker
         );
         assert_eq!(afloop(&call(0, None, fout), false), Afloop::Geweigerd);
         for status in [302, 400, 401, 403, 404, 429] {
@@ -478,7 +518,7 @@ mod tests {
             );
         }
         // No answer, a server fault, an answer that cannot be read.
-        for status in [0, 200, 408, 500, 502, 503, 504] {
+        for status in [0, 200, 408, 409, 422, 500, 502, 503, 504] {
             assert_eq!(
                 afloop(&call(status, None, fout), true),
                 Afloop::Onzeker,

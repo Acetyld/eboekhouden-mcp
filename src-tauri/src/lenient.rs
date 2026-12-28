@@ -47,6 +47,53 @@ pub fn fit(arguments: &mut JsonObject, schema: &JsonObject) {
     }
 }
 
+/// The first field of the arguments, at any depth, that the schema does not know: serde leaves such a field aside.
+pub fn unknown_field(arguments: &JsonObject, schema: &JsonObject) -> Option<String> {
+    unknown_in(
+        &Value::Object(arguments.clone()),
+        &Value::Object(schema.clone()),
+        schema,
+        0,
+    )
+}
+
+fn unknown_in(value: &Value, schema: &Value, root: &JsonObject, depth: u8) -> Option<String> {
+    if depth > MAX_DEPTH {
+        return None;
+    }
+    let schema = resolved(schema, root)?;
+    for key in ["anyOf", "oneOf"] {
+        if let Some(Value::Array(choices)) = schema.get(key) {
+            let mut found = choices
+                .iter()
+                .map(|choice| unknown_in(value, choice, root, depth + 1));
+            // Known when one of the choices knows all of it.
+            let first = found.next()?;
+            return found.fold(first, |known, next| known.and(next));
+        }
+    }
+    match value {
+        Value::Object(fields) => {
+            let Some(Value::Object(properties)) = schema.get("properties") else {
+                return None;
+            };
+            fields.iter().find_map(|(name, field)| {
+                properties.get(name).map_or_else(
+                    || Some(name.clone()),
+                    |field_schema| unknown_in(field, field_schema, root, depth + 1),
+                )
+            })
+        }
+        Value::Array(items) => {
+            let item_schema = schema.get("items")?;
+            items
+                .iter()
+                .find_map(|item| unknown_in(item, item_schema, root, depth + 1))
+        }
+        _ => None,
+    }
+}
+
 /// How deep a schema may refer on: the tools' schemas go three levels down at most.
 const MAX_DEPTH: u8 = 12;
 

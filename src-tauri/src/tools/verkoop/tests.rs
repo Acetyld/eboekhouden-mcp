@@ -1206,6 +1206,9 @@ fn answer(
     match (method, path) {
         ("GET", "offerte/7") => json(offerte()),
         ("GET", "offerteregel/getbyofferteid/7") => json(offerteregels()),
+        ("GET", "factuuritem/griditems") => json(json!([
+            {"id": 9001, "omschrijving": "Ontwerp", "aantal": 1, "prijsExcl": 100.0, "btw": "HOOG_VERK_21", "grootboekId": 80}
+        ])),
         ("GET", "relatie/3") => json(relatie()),
         ("GET", "relatie/4") => json(json!({"id": 4, "bedrijf": "Bakkerij Oost"})),
         ("GET", "relatie/5") => json(

@@ -2053,9 +2053,11 @@ pub fn factuur_nieuw(
     factuur.insert("btwHoog".into(), json!(0));
     factuur.insert("totaal".into(), json!(0));
     if let Some(tekst) = text(&args.factuurtekst) {
+        crate::stand::erbij(line("Factuurtekst", &tekst));
         factuur.insert("factuurtekst".into(), json!(tekst));
     }
     if let Some(kenmerk) = text(&args.kenmerk) {
+        crate::stand::erbij(line("Kenmerk", &kenmerk));
         factuur.insert("kenmerk".into(), json!(kenmerk));
     }
     let mut body = Map::new();
@@ -2353,6 +2355,9 @@ pub fn factuur_credit(
         line("Datum", dutch(datum)),
     ];
     let mut totaal = 0.0;
+    // The card of `akkoord` counts the discount of a line; the approval window shows what it always showed.
+    let kaart = crate::stand::nu().is_some();
+    let mut totaal_bekend = true;
     for (i, row) in rows.iter().enumerate() {
         let bad = || "e-Boekhouden gaf een factuurregel in een onbekende vorm terug".to_owned();
         let aantal = -row.get("aantal").and_then(Value::as_f64).ok_or_else(bad)?;
@@ -2389,17 +2394,40 @@ pub fn factuur_credit(
                 item.insert(name.into(), value.clone());
             }
         }
+        let korting = kaart
+            .then(|| item.get("korting").and_then(Value::as_f64))
+            .flatten()
+            .filter(|k| *k != 0.0);
+        let percentage = item.get("kortingIsPerc").and_then(Value::as_bool) == Some(true);
+        let words = match korting {
+            None => String::new(),
+            Some(k) if percentage => {
+                totaal -= aantal * incl * k / 100.0;
+                format!(", met {} % korting", k.to_string().replace('.', ","))
+            }
+            Some(k) => {
+                totaal_bekend = false;
+                format!(", met {} korting", euro(k))
+            }
+        };
         totaal += aantal * incl;
         lines.push(line(
             &format!("Regel {}", i + 1),
             format!(
-                "{aantal} x {omschrijving}: {} per stuk incl. btw",
+                "{aantal} x {omschrijving}: {} per stuk incl. btw{words}",
                 euro(incl)
             ),
         ));
         credit_items.push(Value::Object(item));
     }
-    lines.push(line("Totaal incl. btw", euro(totaal)));
+    lines.push(if totaal_bekend {
+        line("Totaal incl. btw", euro(totaal))
+    } else {
+        line(
+            "Totaal incl. btw",
+            "rekent e-Boekhouden uit: een regel heeft een korting in euro's",
+        )
+    });
     let mut factuur = Map::new();
     factuur.insert("relatieId".into(), kept["relatieId"].clone());
     factuur.insert("nummer".into(), json!(nummer));
@@ -3166,6 +3194,7 @@ pub fn abonnement_nieuw(
     factuur.insert("factOm2".into(), json!("Periode: [START] t/m [EIND]"));
     factuur.insert("autoVerwerkMethod".into(), Value::Null);
     if let Some(kenmerk) = text(&args.kenmerk) {
+        crate::stand::erbij(line("Kenmerk", &kenmerk));
         factuur.insert("kenmerk".into(), json!(kenmerk));
     }
     if args.niet_factureren == Some(true) {
