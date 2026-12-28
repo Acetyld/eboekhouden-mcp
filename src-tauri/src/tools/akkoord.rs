@@ -1,12 +1,12 @@
-//! The source side of the approval service `akkoord` (deploy/akkoord in the Bifrost gateway's repo, CONTRACT.md):
-//! `akkoord` shows Dion one card with every change on it and carries out what he said yes to.
+//! The source side of the approval service `akkoord` (its CONTRACT.md is the agreement):
+//! `akkoord` shows the user one card with every change on it and carries out what they said yes to.
 //!
 //! - `akkoord_voorbeeld` prepares one change and tells what it would do. It has a reading path of its own: it
 //!   calls the reading half of a write tool (`plan_...`), which holds a `Lezer` that cannot write, and never the
 //!   tool, `approve` or `Plan::doen`. So it changes nothing at any `Level`, `Auto` included. Behind that,
 //!   stand.rs refuses at the door every request that is not a known read.
-//! - `akkoord_uitvoeren` carries out exactly that change, with the proof of Dion's yes (bewijs.rs): it prepares
-//!   the change again from what e-Boekhouden has now, and stops when the fingerprint differs from the one Dion
+//! - `akkoord_uitvoeren` carries out exactly that change, with the proof of the user's yes (bewijs.rs): it prepares
+//!   the change again from what e-Boekhouden has now, and stops when the fingerprint differs from the one the user
 //!   approved.
 //!
 //! What a card holds is in no log and on no disk: neither tool writes to the request log. Only a change that is
@@ -236,7 +236,7 @@ enum Status {
     Gedaan,
     /// Certainly nothing happened.
     Mislukt,
-    /// Certainly nothing happened: e-Boekhouden no longer has what Dion saw.
+    /// Certainly nothing happened: e-Boekhouden no longer has what the user saw.
     Gewijzigd,
     Onbekend,
 }

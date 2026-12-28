@@ -1,4 +1,4 @@
-//! The card Dion sees: what a write tool prepared (`Built`), told in the blocks `akkoord` draws
+//! The card the user sees: what a write tool prepared (`Built`), told in the blocks `akkoord` draws
 //! (`Deel` in contract.ts). Old and new values stand side by side, nothing is left out without saying so.
 
 use std::collections::HashMap;

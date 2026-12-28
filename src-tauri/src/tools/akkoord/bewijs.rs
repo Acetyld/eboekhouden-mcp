@@ -1,5 +1,5 @@
-//! The proof that Dion said yes to exactly this change on exactly this server, as `akkoord` makes it:
-//! `<geldig_tot>.<nonce>.<hmac>` (CONTRACT.md of deploy/akkoord in the Bifrost gateway's repo).
+//! The proof that the user said yes to exactly this change on exactly this server, as `akkoord` makes it:
+//! `<geldig_tot>.<nonce>.<hmac>` (CONTRACT.md of `akkoord`).
 
 use std::collections::HashMap;
 use std::sync::Mutex;

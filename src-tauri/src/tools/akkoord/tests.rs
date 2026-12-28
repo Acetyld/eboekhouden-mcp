@@ -450,7 +450,7 @@ async fn a_proof_that_does_not_hold_changes_nothing() {
         ),
         (
             "another server",
-            maak(SLEUTEL, "teams_verbleif_send", afdruk, &opdracht, tot),
+            maak(SLEUTEL, "andere_server", afdruk, &opdracht, tot),
         ),
         (
             "another card",

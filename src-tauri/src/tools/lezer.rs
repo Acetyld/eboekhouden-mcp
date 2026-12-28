@@ -1,7 +1,7 @@
 //! What a write tool may use to prepare its change. `Lezer` holds the app's state in a private field and
 //! offers only reads, so the part of a write tool that prepares (`plan_...`) cannot change anything at
 //! e-Boekhouden: the compiler refuses it. The change itself is `Plan::doen`, which gets the whole `EbMcp`
-//! and runs only after the approval (`write_tool`) or after Dion's proof (`akkoord_uitvoeren`).
+//! and runs only after the approval (`write_tool`) or after the proof of `akkoord` (`akkoord_uitvoeren`).
 
 use std::collections::HashMap;
 use std::future::Future;
