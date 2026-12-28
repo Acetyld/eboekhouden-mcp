@@ -931,8 +931,9 @@ mod tests {
     }
 
     /// On the server a session nobody uses is forgotten: its id gets the 404 on which a client starts a new one,
-    /// and what was signed in or waited for approval is still there. A session with a call that still runs, with
-    /// a stream that is still open or with one call after the other is in use, however long that takes.
+    /// and what was signed in or waited for approval is still there. A session with a call that still runs (also
+    /// when its client went away), with a stream that is still open or with one call after the other is in use,
+    /// however long that takes.
     #[tokio::test]
     async fn the_server_forgets_only_sessions_nobody_uses() {
         use crate::accounts::{AccountInput, Rights, Store};
@@ -1017,28 +1018,49 @@ mod tests {
             post(list, Some(session)).await.unwrap().status()
         };
 
-        let all = futures_util::future::join3(
+        // A booking that waits for approval, and the call that gives it.
+        let propose = async |session: &str| {
+            let booking = serde_json::json!({
+                "soort": "geld_uitgegeven", "datum": "2026-11-06", "rekening": "1010", "omschrijving": "Parkeergarage",
+                "regels": [{"tegenrekening": "4550", "bedrag": 2}], "bankregel_id": 465233844u64
+            });
+            let (is_error, text) = call(session, "mutatie_toevoegen", booking).await;
+            assert!(!is_error, "{text}");
+            let waiting: serde_json::Value = serde_json::from_str(&text).unwrap();
+            serde_json::json!({"voorstel_id": waiting_id(&text), "administratie": waiting["account"], "wijziging": waiting["titel"], "details": waiting["details"]})
+        };
+
+        let all = futures_util::future::join4(
             async {
                 let session = open().await;
-                let booking = serde_json::json!({
-                    "soort": "geld_uitgegeven", "datum": "2026-11-06", "rekening": "1010", "omschrijving": "Parkeergarage",
-                    "regels": [{"tegenrekening": "4550", "bedrag": 2}], "bankregel_id": 465233844u64
-                });
-                let (is_error, text) = call(&session, "mutatie_toevoegen", booking).await;
-                assert!(!is_error, "{text}");
-                let id = waiting_id(&text);
-                let waiting: serde_json::Value = serde_json::from_str(&text).unwrap();
+                let yes = propose(&session).await;
                 tokio::time::sleep(LONGER).await;
                 assert_eq!(list(&session).await, 404);
 
                 // Another session approves it: neither the proposal nor the sign-in went with the first one. The
                 // booking takes longer than a session may sit unused, and the session is still there after it.
                 let session = open().await;
-                let yes = serde_json::json!({"voorstel_id": id, "administratie": waiting["account"], "wijziging": waiting["titel"], "details": waiting["details"]});
                 let (is_error, text) = call(&session, "akkoord_geven", yes).await;
                 assert!(!is_error && text.contains("\"uitgevoerd\""), "{text}");
                 assert_eq!(list(&session).await, 200, "after a long call");
-                assert_eq!(seen.lock().unwrap().len(), 1);
+            },
+            async {
+                let session = open().await;
+                let yes = propose(&session).await;
+                let gone = request(reqwest::Method::POST, Some(&session))
+                    .json(&serde_json::json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "akkoord_geven", "arguments": yes}}))
+                    .timeout(IDLE / 5)
+                    .send()
+                    .await;
+                let cut_off = match gone {
+                    Ok(answer) => answer.text().await.is_err(),
+                    Err(e) => e.is_timeout(),
+                };
+                assert!(cut_off, "the client goes away during the call");
+                tokio::time::sleep(IDLE * 8 / 5).await;
+                assert_eq!(list(&session).await, 200, "the call still runs");
+                tokio::time::sleep(LONGER + IDLE).await;
+                assert_eq!(list(&session).await, 404, "the call is done");
             },
             async {
                 let session = open().await;
@@ -1065,6 +1087,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(60), all)
             .await
             .expect("the server answers");
+        assert_eq!(seen.lock().unwrap().len(), 2, "each booking went out once");
     }
 
     /// `inloggen` starts the sign-in the app's own button starts, waits for its end and tells how it went.

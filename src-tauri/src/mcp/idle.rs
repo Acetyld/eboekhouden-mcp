@@ -3,7 +3,7 @@
 //!
 //! rmcp has a time limit of its own, but that counts messages: it would also end a session whose call still runs or
 //! whose stream is still open. Here a session is in use from the start of a request until its answer is sent to the
-//! end, and only the time after that counts.
+//! end and the call is done, also when the client went away meanwhile. Only the time after that counts.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -28,7 +28,7 @@ const SESSION_HEADER: &str = "mcp-session-id";
 pub(super) struct Usage(Mutex<HashMap<String, Session>>);
 
 struct Session {
-    /// The requests whose answer is not sent to the end.
+    /// The requests that still run or whose answer is not sent to the end.
     open: usize,
     /// When the last of those ended, or when the session was first seen.
     since: Instant,
@@ -46,7 +46,7 @@ impl Session {
     }
 }
 
-/// One request that uses a session, until this is dropped.
+/// One request that uses a session, until the last copy of this is dropped.
 struct InUse {
     usage: Arc<Usage>,
     id: String,
@@ -99,7 +99,7 @@ impl Usage {
 /// Keeps count of the requests per session.
 pub(super) async fn count(
     State(usage): State<Arc<Usage>>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
     let id = request
@@ -114,6 +114,9 @@ pub(super) async fn count(
         // What rmcp answers on a session it does not know: the client starts a new one.
         return (StatusCode::NOT_FOUND, "Not Found: Session not found").into_response();
     };
+    // rmcp gives what is in the request to the call, which keeps it until it is done.
+    let in_use = Arc::new(in_use);
+    request.extensions_mut().insert(in_use.clone());
     let response = next.run(request).await;
     let stream = response
         .headers()
